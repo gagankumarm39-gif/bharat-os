@@ -1,8 +1,11 @@
 /*
  * Bharat OS - kernel entry point.
  *
- * Boots via the Limine protocol and brings up serial + framebuffer output.
- * (Milestone 1: behaviour-preserving refactor into serial/fb/string modules.)
+ * Boots via the Limine protocol, brings up serial + framebuffer, then routes
+ * all text through the console subsystem.
+ *
+ * Stage 0: bootable "Hello, Bharat OS" (Limine, higher-half kernel).
+ * Stage 1: serial / framebuffer / console subsystems + kprintf + panic.
  */
 
 #include <stdint.h>
@@ -12,6 +15,7 @@
 #include "limine.h"
 #include "serial.h"
 #include "fb.h"
+#include "console.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -38,6 +42,8 @@ static void hcf(void) {
     for (;;) __asm__ volatile("hlt");
 }
 
+/* Draw a string straight to the framebuffer (used for the boot splash, which
+ * lives outside the scrolling console region). */
 static void draw_string(uint32_t px, uint32_t py, const char *s,
                         uint32_t fg, uint32_t scale) {
     for (; *s; s++) {
@@ -50,11 +56,14 @@ void kmain(void) {
     if (!LIMINE_BASE_REVISION_SUPPORTED) hcf();
 
     serial_init();
-    serial_puts("\n");
-    serial_puts("========================================\n");
-    serial_puts("Hello, Bharat OS\n");
-    serial_puts("========================================\n");
-    serial_puts("[boot] Limine protocol handshake OK\n");
+
+    /* Until a framebuffer console region is bound, console output is
+     * serial-only - so this banner reaches the serial log exactly as before. */
+    console_puts("\n");
+    console_puts("========================================\n");
+    console_puts("Hello, Bharat OS\n");
+    console_puts("========================================\n");
+    console_puts("[boot] Limine protocol handshake OK\n");
 
     if (framebuffer_request.response != NULL &&
         framebuffer_request.response->framebuffer_count >= 1) {
@@ -63,25 +72,33 @@ void kmain(void) {
             framebuffer_request.response->framebuffers[0];
 
         fb_init(fb->address, fb->width, fb->height, fb->pitch);
-        serial_puts("[boot] framebuffer acquired\n");
 
         const uint32_t saffron = 0xFF9933;
         const uint32_t white   = 0xFFFFFF;
         const uint32_t green   = 0x138808;
 
+        /* Boot splash - preserved from Stage 0 (tricolour identity + banner). */
         fb_clear(0x000000);
-
         uint32_t band = fb_height() / 24;
         fb_fill_rect(0, 0, fb_width(), band, saffron);
         fb_fill_rect(0, fb_height() - band, fb_width(), band, green);
-
         draw_string(32, fb_height() / 2 - 16, "Hello, Bharat OS", white, 3);
         draw_string(32, fb_height() / 2 + 24,
-                    "Stage 0: bootable kernel online.", saffron, 1);
+                    "Stage 1: console + kprintf + panic", saffron, 1);
+
+        /* Scrolling console region: below the splash, above the bottom band. */
+        uint32_t region_top    = fb_height() / 2 + 48;
+        uint32_t region_bottom = fb_height() - band - 8;
+        uint32_t region_h = region_bottom > region_top
+                          ? region_bottom - region_top : 0;
+        console_init(32, region_top, fb_width() - 64, region_h);
+
+        console_puts("[boot] framebuffer acquired\n");
+        console_puts("[boot] console subsystem online\n");
     } else {
-        serial_puts("[boot] WARNING: no framebuffer available\n");
+        console_puts("[boot] WARNING: no framebuffer available\n");
     }
 
-    serial_puts("[boot] Stage 0 complete. Halting.\n");
+    console_puts("[boot] Stage 1 (console) ready. Halting.\n");
     hcf();
 }
