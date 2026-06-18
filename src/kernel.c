@@ -17,6 +17,7 @@
 #include "fb.h"
 #include "console.h"
 #include "kprintf.h"
+#include "panic.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -106,6 +107,12 @@ void kmain(void) {
             -2026, 2026u, 0xBEEFu, (void *)&framebuffer_request);
     kprintf("[boot] kprintf: str=%s char=%c pct=%% width=[%5d] size=%zu\n",
             "ok", '!', 42, sizeof(void *));
+
+#ifdef PANIC_TEST
+    /* Build with -DPANIC_TEST to exercise the panic path (not in normal boot). */
+    panic("panic self-test: code=%d at %p reason=\"%s\"",
+          42, (void *)kmain, "deliberate");
+#endif
 
     kprintf("[boot] Stage 1 ready. Halting.\n");
     hcf();
