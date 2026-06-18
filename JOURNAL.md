@@ -64,5 +64,47 @@ banner is present and the framebuffer is non-blank.
 **Result:** ✅ Verified 2026-06-18. Serial printed the banner; framebuffer rendered `Hello, Bharat OS` (1280x800) with the tricolour bands. `make && scripts/verify.sh` passes both checks.
 
 ### Next
-Stage 1 (GDT/IDT/interrupts) — deliberately NOT started until Stage 0 is
+Stage 1 (core kernel I/O: console + kprintf + panic).
+
+---
+
+## 2026-06-18 — Stage 1: core kernel I/O
+
+Built the reusable output stack on top of Stage 0. Resumed from the
+modularization commit (`4789e6b`, "Stage 1 (1/4)"), which had already split the
+Stage 0 kernel into `serial`, `fb` and `string` modules.
+
+**Numbering correction.** An earlier `PROGRESS.md` draft labelled "Stage 1" as
+GDT/IDT/interrupts. That contradicts the architecture doc and the commit history
+("Stage 1 (1/4): modularize…"). Stage 1 is the core-I/O milestone; GDT/IDT is now
+Stage 2. `PROGRESS.md` renumbered accordingly.
+
+**Console subsystem (`console.c/.h`).** A text layer over the framebuffer and
+serial. It owns a rectangular framebuffer region (so the boot splash can live
+outside it), tracks a cursor, wraps at the right edge, interprets `\n \r \t \b`,
+and scrolls with `fb_copy_rect` when it reaches the bottom. Every byte is
+mirrored to COM1, so headless/automated boots capture exactly what's on screen.
+It works before the framebuffer is up (serial-only) — which is why the Stage 0
+serial banner still appears byte-for-byte: those lines are printed before the
+console region is bound.
+
+**kprintf (`kprintf.c/.h`).** A freestanding printf subset writing through the
+console: `%c %s %d %i %u %x %X %p %%`, minimum field width, `0` zero-padding, and
+`l`/`ll`/`z` length modifiers. `kvprintf` is exposed so `panic()` can forward its
+varargs. Used `__attribute__((format(printf,…)))` — which immediately caught a
+real bug: Limine's framebuffer dimensions are `uint64_t`, so the boot log needed
+`%lu`, not `%u`.
+
+**panic (`panic.c/.h`).** `noreturn` fatal handler: `cli`, repaint the whole
+screen as a red error console, dump a formatted message to framebuffer + serial,
+then `hlt` forever. Verified with a `-DPANIC_TEST` build (kept out of the normal
+boot path) — the panic banner and message print and the kernel halts before
+"Stage 1 ready".
+
+**Result:** ✅ Verified 2026-06-18. `make` is warning-clean; `scripts/verify.sh`
+passes (serial banner + non-blank framebuffer). Output path is
+`kprintf → console → {framebuffer, serial}`. Stage 0 splash preserved.
+
+### Next
+Stage 2 (GDT / IDT / interrupts) — deliberately NOT started until Stage 1 is
 signed off.

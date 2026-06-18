@@ -45,16 +45,41 @@ console and the framebuffer.
 
 ---
 
-## Upcoming (NOT started — gated behind verified Stage 0)
+## Stage 1 — Core kernel I/O (serial · framebuffer · console · kprintf · panic) ✅
+
+Goal: turn the Stage 0 one-shot boot output into reusable subsystems, then build
+formatted output and a fatal-error path on top.
+
+| Step | Item                                              | Status |
+| ---- | ------------------------------------------------- | ------ |
+| 1    | Modularize Stage 0 → `serial` / `fb` / `string`   | ✅     |
+| 2    | `console` subsystem (fb region + serial mirror,   | ✅     |
+|      | cursor, wrap, `\n \r \t \b`, scrolling)           |        |
+| 3    | `kprintf` (`%c %s %d %i %u %x %X %p %%`, width,    | ✅     |
+|      | zero-pad, `l`/`ll`/`z` lengths) + `kvprintf`      |        |
+| 4    | `panic()` — red screen + serial dump + halt       | ✅     |
+
+**Output path:** `kprintf` → `console` → { `fb` (framebuffer region) + `serial`
+(COM1 mirror) }. The Stage 0 splash (tricolour bands + "Hello, Bharat OS"
+banner) is preserved; boot logs now scroll in a console region below it.
+Verified in QEMU: clean build (no warnings), serial + framebuffer output, and
+the `-DPANIC_TEST` build confirms the panic path.
+
+---
+
+## Upcoming (NOT started — gated behind verified Stage 1)
+
+> Note: earlier drafts numbered GDT/IDT as "Stage 1"; renumbered below so Stage 1
+> is the core-I/O milestone above (matches the commit history and architecture doc).
 
 | Stage | Item                                   | Status |
 | ----- | -------------------------------------- | ------ |
-| 1     | GDT / IDT / interrupts                 | ⬜     |
-| 2     | Physical & virtual memory management   | ⬜     |
-| 3     | Kernel heap                            | ⬜     |
-| 4     | Scheduling / tasks                     | ⬜     |
-| 5     | Filesystems                            | ⬜     |
-| 6     | Networking                             | ⬜     |
-| 7     | GUI                                    | ⬜     |
+| 2     | GDT / IDT / interrupts                 | ⬜     |
+| 3     | Physical & virtual memory management   | ⬜     |
+| 4     | Kernel heap                            | ⬜     |
+| 5     | Scheduling / tasks                     | ⬜     |
+| 6     | Filesystems                            | ⬜     |
+| 7     | Networking                             | ⬜     |
+| 8     | GUI                                    | ⬜     |
 
-These remain untouched until the Stage 0 milestone is verified and signed off.
+These remain untouched until the Stage 1 milestone is verified and signed off.
