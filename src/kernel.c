@@ -16,6 +16,7 @@
 #include "serial.h"
 #include "fb.h"
 #include "console.h"
+#include "kprintf.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -93,12 +94,19 @@ void kmain(void) {
                           ? region_bottom - region_top : 0;
         console_init(32, region_top, fb_width() - 64, region_h);
 
-        console_puts("[boot] framebuffer acquired\n");
-        console_puts("[boot] console subsystem online\n");
+        kprintf("[boot] framebuffer acquired: %lux%lu, pitch %lu\n",
+                fb->width, fb->height, fb->pitch);
+        kprintf("[boot] console subsystem online\n");
     } else {
         console_puts("[boot] WARNING: no framebuffer available\n");
     }
 
-    console_puts("[boot] Stage 1 (console) ready. Halting.\n");
+    /* kprintf self-test: exercise the format conversions once at boot. */
+    kprintf("[boot] kprintf online: dec=%d uint=%u hex=0x%08x ptr=%p\n",
+            -2026, 2026u, 0xBEEFu, (void *)&framebuffer_request);
+    kprintf("[boot] kprintf: str=%s char=%c pct=%% width=[%5d] size=%zu\n",
+            "ok", '!', 42, sizeof(void *));
+
+    kprintf("[boot] Stage 1 ready. Halting.\n");
     hcf();
 }
