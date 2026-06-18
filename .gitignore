@@ -1,0 +1,15 @@
+# Build artefacts
+/build/
+/iso_root/
+*.iso
+*.o
+*.d
+
+# Limine host tool build output (the cloned binaries are kept; the compiled
+# host utility and object files are regenerated locally).
+/limine/limine
+/limine/*.o
+
+# Editor / OS cruft
+*.swp
+.DS_Store

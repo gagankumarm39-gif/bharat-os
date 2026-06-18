@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+#
+# Bharat OS - automated boot verification.
+#
+# Boots the ISO headless, captures the serial console, grabs a framebuffer
+# screenshot over QMP, then asserts that:
+#   1. the serial console printed "Hello, Bharat OS", and
+#   2. the framebuffer was actually drawn to (non-black pixels present).
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+ISO="bharat-os.iso"
+SERIAL_LOG="build/serial.log"
+SHOT="build/framebuffer.ppm"
+QMP_SOCK="build/qmp.sock"
+
+mkdir -p build
+rm -f "$SERIAL_LOG" "$SHOT" "$QMP_SOCK"
+
+echo "[verify] launching QEMU (headless)..."
+qemu-system-x86_64 \
+    -M q35 -m 512M \
+    -cdrom "$ISO" -boot d \
+    -display none \
+    -serial "file:$SERIAL_LOG" \
+    -qmp "unix:$QMP_SOCK,server,nowait" \
+    -no-reboot &
+QEMU_PID=$!
+
+cleanup() { kill "$QEMU_PID" 2>/dev/null || true; }
+trap cleanup EXIT
+
+# Give the kernel time to boot and draw, then screenshot via QMP.
+sleep 4
+
+python3 - "$QMP_SOCK" "$SHOT" <<'PY'
+import socket, json, sys, time
+sock_path, shot = sys.argv[1], sys.argv[2]
+s = socket.socket(socket.AF_UNIX)
+for _ in range(50):
+    try:
+        s.connect(sock_path); break
+    except OSError:
+        time.sleep(0.1)
+f = s.makefile("rw")
+f.readline()                                   # QMP greeting
+def cmd(obj):
+    f.write(json.dumps(obj) + "\r\n"); f.flush()
+    while True:
+        line = f.readline()
+        if not line:
+            return None
+        msg = json.loads(line)
+        if "return" in msg or "error" in msg:
+            return msg
+cmd({"execute": "qmp_capabilities"})
+r = cmd({"execute": "screendump", "arguments": {"filename": shot}})
+print("[verify] screendump:", r)
+PY
+
+sleep 1
+cleanup
+trap - EXIT
+sleep 0.5
+
+echo
+echo "===================== serial console ====================="
+cat "$SERIAL_LOG" || true
+echo "=========================================================="
+echo
+
+PASS=1
+
+if grep -q "Hello, Bharat OS" "$SERIAL_LOG"; then
+    echo "[PASS] serial console printed 'Hello, Bharat OS'"
+else
+    echo "[FAIL] serial console did not contain 'Hello, Bharat OS'"
+    PASS=0
+fi
+
+if [ -f "$SHOT" ]; then
+    # Count distinct non-black bytes in the PPM body as a proxy for "drew something".
+    NONBLACK=$(python3 - "$SHOT" <<'PY'
+import sys
+data = open(sys.argv[1], "rb").read()
+# Skip the PPM header (3 whitespace-separated tokens after magic).
+i, tok = 0, 0
+while tok < 4 and i < len(data):
+    if data[i] in b" \t\n\r":
+        tok += 1
+    i += 1
+body = data[i:]
+print(sum(1 for b in body if b != 0))
+PY
+)
+    echo "[info] framebuffer screenshot saved to $SHOT ($NONBLACK non-black bytes)"
+    if [ "$NONBLACK" -gt 1000 ]; then
+        echo "[PASS] framebuffer was drawn to (non-black pixels present)"
+    else
+        echo "[FAIL] framebuffer appears blank"
+        PASS=0
+    fi
+else
+    echo "[FAIL] no framebuffer screenshot captured"
+    PASS=0
+fi
+
+echo
+if [ "$PASS" -eq 1 ]; then
+    echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."
+    exit 0
+else
+    echo "[verify] verification FAILED."
+    exit 1
+fi
