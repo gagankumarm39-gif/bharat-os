@@ -18,6 +18,7 @@
 #include "console.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "gdt.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -66,6 +67,11 @@ void kmain(void) {
     console_puts("Hello, Bharat OS\n");
     console_puts("========================================\n");
     console_puts("[boot] Limine protocol handshake OK\n");
+
+    /* Stage 2 (1/6): install the kernel's own GDT (flat segments, ring 0).
+     * Replaces the GDT Limine left us with a layout we control and extend. */
+    gdt_init();
+    console_puts("[cpu] GDT loaded (flat segments, ring 0)\n");
 
     if (framebuffer_request.response != NULL &&
         framebuffer_request.response->framebuffer_count >= 1) {

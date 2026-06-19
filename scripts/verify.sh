@@ -79,6 +79,15 @@ else
     PASS=0
 fi
 
+# Stage 2 (1/6): the kernel survives loading its own GDT and reloading CS/segs.
+# (A bad GDT triple-faults before this line ever prints.)
+if grep -q "\[cpu\] GDT loaded" "$SERIAL_LOG"; then
+    echo "[PASS] kernel GDT loaded (segments reloaded, boot survived)"
+else
+    echo "[FAIL] serial console did not contain '[cpu] GDT loaded'"
+    PASS=0
+fi
+
 if [ -f "$SHOT" ]; then
     # Count distinct non-black bytes in the PPM body as a proxy for "drew something".
     NONBLACK=$(python3 - "$SHOT" <<'PY'

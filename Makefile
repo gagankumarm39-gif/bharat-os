@@ -9,8 +9,12 @@
 KERNEL := build/bharat-os.elf
 ISO    := bharat-os.iso
 
-CC := gcc
-LD := ld
+CC  := gcc
+LD  := ld
+ASM := nasm
+
+# Assembler: 64-bit ELF objects with DWARF debug info.
+ASMFLAGS := -f elf64 -g -F dwarf
 
 # Preprocessor: header search path + automatic dependency tracking.
 CPPFLAGS := -I src -I limine -MMD -MP
@@ -42,9 +46,10 @@ LDFLAGS := \
 	--gc-sections \
 	-T linker.ld
 
-CFILES := $(shell find src -name '*.c')
-OBJ    := $(CFILES:.c=.o)
-DEPS   := $(CFILES:.c=.d)
+CFILES   := $(shell find src -name '*.c')
+ASMFILES := $(shell find src -name '*.asm')
+OBJ      := $(CFILES:.c=.o) $(ASMFILES:.asm=.o)
+DEPS     := $(CFILES:.c=.d)
 
 .PHONY: all kernel iso run run-serial clean
 
@@ -60,6 +65,9 @@ $(KERNEL): $(OBJ) linker.ld
 
 src/%.o: src/%.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
+
+src/%.o: src/%.asm
+	$(ASM) $(ASMFLAGS) $< -o $@
 
 $(ISO): $(KERNEL) limine.conf scripts/make_iso.sh
 	./scripts/make_iso.sh
