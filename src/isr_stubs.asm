@@ -59,6 +59,15 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
+; Hardware IRQ0 (PIT), remapped to vector 32. Direct-wired for Stage 2 (4/6);
+; the full set of IRQ stubs arrives with the interrupt framework (5/6). The
+; PIC never pushes an error code, so push a dummy 0 to keep the frame uniform.
+global irq0
+irq0:
+    push qword 0            ; dummy error code
+    push qword 32           ; vector number (IRQ0 -> 0x20)
+    jmp isr_common
+
 ; Common tail: build struct registers on the stack, dispatch, unwind, IRETQ.
 isr_common:
     push rax

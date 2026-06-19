@@ -11,6 +11,8 @@
 #include "isr.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "pic.h"
+#include "pit.h"
 
 static const char *const exception_names[32] = {
     "Divide-by-Zero (#DE)",
@@ -44,6 +46,24 @@ static const char *const exception_names[32] = {
 };
 
 void isr_handler(struct registers *r) {
+    /* Hardware IRQs (PIC-remapped to vectors 32..47). Direct-wired until the
+     * interrupt framework (5/6); only IRQ0 (the PIT) is unmasked at this stage.
+     * An interrupt gate already cleared IF, so this runs without nesting. */
+    if (r->vector >= 32 && r->vector <= 47) {
+        uint8_t irq = (uint8_t)(r->vector - 32);
+
+        /* Spurious IRQ7/15 carry no real request and must not be EOI'd. */
+        if (pic_is_spurious(irq))
+            return;
+
+        if (irq == 0)
+            pit_tick();
+
+        pic_send_eoi(irq);
+        return;
+    }
+
+    /* Vectors 0..31: CPU exceptions - fatal. */
     const char *name = r->vector < 32 ? exception_names[r->vector]
                                       : "Unknown interrupt";
 

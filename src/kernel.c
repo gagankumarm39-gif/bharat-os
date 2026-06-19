@@ -22,6 +22,7 @@
 #include "tss.h"
 #include "idt.h"
 #include "pic.h"
+#include "pit.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -129,6 +130,25 @@ void kmain(void) {
             -2026, 2026u, 0xBEEFu, (void *)&framebuffer_request);
     kprintf("[boot] kprintf: str=%s char=%c pct=%% width=[%5d] size=%zu\n",
             "ok", '!', 42, sizeof(void *));
+
+    /* Stage 2 (4/6): start the PIT, unmask ONLY IRQ0, then enable interrupts.
+     * This is the first live hardware interrupt in Bharat OS. */
+    pit_init(PIT_FREQUENCY);
+    kprintf("[time] PIT initialised at %u Hz (IRQ0)\n", PIT_FREQUENCY);
+    pic_clear_mask(0);
+    __asm__ volatile("sti");
+    console_puts("[irq] interrupts enabled (sti); IRQ0 unmasked\n");
+
+    /* Prove IRQ0 is firing: sample the tick counter, hlt until the timer has
+     * advanced it by 20 (~200 ms), then sample again. B > A means the handler
+     * ran. If IRQ0 never fired this would hlt forever and the marker below
+     * would never print - so the test fails loudly rather than lying. */
+    uint64_t ticks_a = pit_ticks();
+    kprintf("[time] tick sample A: %lu\n", ticks_a);
+    uint64_t start = pit_ticks();
+    while (pit_ticks() - start < 20)
+        __asm__ volatile("hlt");
+    kprintf("[time] tick sample B: %lu (IRQ0 firing)\n", pit_ticks());
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a

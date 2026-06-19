@@ -112,6 +112,31 @@ else
     PASS=0
 fi
 
+# Stage 2 (4/6): PIT @100Hz initialised and interrupts enabled.
+if grep -q "\[time\] PIT initialised at 100 Hz" "$SERIAL_LOG"; then
+    echo "[PASS] PIT initialised at 100 Hz"
+else
+    echo "[FAIL] serial console did not contain PIT init marker"
+    PASS=0
+fi
+
+if grep -q "\[irq\] interrupts enabled (sti)" "$SERIAL_LOG"; then
+    echo "[PASS] interrupts enabled (sti), IRQ0 unmasked"
+else
+    echo "[FAIL] serial console did not contain the sti marker"
+    PASS=0
+fi
+
+# Stage 2 (4/6): prove the tick counter advanced => IRQ0 actually fired.
+TA=$(grep -oE "tick sample A: [0-9]+" "$SERIAL_LOG" | grep -oE "[0-9]+$")
+TB=$(grep -oE "tick sample B: [0-9]+" "$SERIAL_LOG" | grep -oE "[0-9]+$")
+if [ -n "$TA" ] && [ -n "$TB" ] && [ "$TB" -gt "$TA" ]; then
+    echo "[PASS] PIT tick counter advanced: A=$TA -> B=$TB (IRQ0 firing)"
+else
+    echo "[FAIL] PIT tick counter did not advance (A='$TA' B='$TB')"
+    PASS=0
+fi
+
 if [ -f "$SHOT" ]; then
     # Count distinct non-black bytes in the PPM body as a proxy for "drew something".
     NONBLACK=$(python3 - "$SHOT" <<'PY'
