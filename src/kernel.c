@@ -19,6 +19,8 @@
 #include "kprintf.h"
 #include "panic.h"
 #include "gdt.h"
+#include "tss.h"
+#include "idt.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -73,6 +75,12 @@ void kmain(void) {
     gdt_init();
     console_puts("[cpu] GDT loaded (flat segments, ring 0)\n");
 
+    /* Stage 2 (2/6): TSS (with IST1 for #DF), then the IDT + exception gates. */
+    tss_init();
+    console_puts("[cpu] TSS + IST loaded (IST1 for #DF)\n");
+    idt_init();
+    console_puts("[cpu] IDT loaded (32 exception vectors)\n");
+
     if (framebuffer_request.response != NULL &&
         framebuffer_request.response->framebuffer_count >= 1) {
 
@@ -113,6 +121,20 @@ void kmain(void) {
             -2026, 2026u, 0xBEEFu, (void *)&framebuffer_request);
     kprintf("[boot] kprintf: str=%s char=%c pct=%% width=[%5d] size=%zu\n",
             "ok", '!', 42, sizeof(void *));
+
+#ifdef EXCEPTION_TEST
+    /* Build with -DEXCEPTION_TEST to prove the exception path: force a
+     * divide-by-zero (#DE, vector 0). The CPU faults into isr0 -> isr_common
+     * -> isr_handler(), which dumps registers and panics. Not in normal boot.
+     * Done in inline asm so -O2 can't fold the division away. */
+    kprintf("[test] forcing divide-by-zero (#DE)...\n");
+    __asm__ volatile(
+        "xorq %%rdx, %%rdx\n\t"   /* RDX:RAX = dividend                */
+        "movq $1, %%rax\n\t"
+        "xorq %%rcx, %%rcx\n\t"   /* divisor = 0                       */
+        "divq %%rcx\n\t"          /* -> #DE                            */
+        ::: "rax", "rcx", "rdx");
+#endif
 
 #ifdef PANIC_TEST
     /* Build with -DPANIC_TEST to exercise the panic path (not in normal boot). */

@@ -21,6 +21,18 @@ struct gdt_entry {
     uint8_t  base_high;     /* base  bits 24..31                         */
 } __attribute__((packed));
 
+/* The TSS descriptor is a 16-byte system descriptor (two GDT slots). */
+struct tss_descriptor {
+    uint16_t limit_low;
+    uint16_t base_low;
+    uint8_t  base_mid;
+    uint8_t  access;        /* present | type 0x9 (available 64-bit TSS) */
+    uint8_t  flags_limit;
+    uint8_t  base_high;
+    uint32_t base_upper;    /* base bits 32..63                          */
+    uint32_t reserved;
+} __attribute__((packed));
+
 /* Operand for the LGDT instruction. */
 struct gdt_ptr {
     uint16_t limit;         /* size of the table in bytes, minus one     */
@@ -40,10 +52,15 @@ struct gdt_ptr {
 #define FLAG_DB         0x40    /* 32-bit default operand size           */
 #define FLAG_LONG       0x20    /* 64-bit code segment                   */
 
-#define GDT_ENTRIES 5
+/* 5 segment descriptors (slots 0..4) + a TSS descriptor occupying slots 5..6. */
+#define GDT_ENTRIES   7
+#define GDT_TSS_SLOT  5
 
 static struct gdt_entry gdt[GDT_ENTRIES];
 static struct gdt_ptr   gdtr;
+
+/* TSS system-descriptor access byte: present | available 64-bit TSS (type 0x9). */
+#define ACCESS_TSS  0x89
 
 /* Defined in gdt_flush.asm: lgdt + reload of CS and the data segments. */
 extern void gdt_flush(struct gdt_ptr *ptr);
@@ -57,6 +74,20 @@ static void gdt_set_gate(int idx, uint8_t access, uint8_t flags) {
     gdt[idx].access      = access;
     gdt[idx].flags_limit = (uint8_t)((flags & 0xF0) | 0x0F);
     gdt[idx].base_high   = 0x00;
+}
+
+void gdt_set_tss(uint64_t base, uint32_t limit) {
+    /* The descriptor spans slots GDT_TSS_SLOT and GDT_TSS_SLOT+1. The GDT is
+     * already loaded (lgdt happened in gdt_init); the CPU re-reads it at LTR. */
+    struct tss_descriptor *d = (struct tss_descriptor *)&gdt[GDT_TSS_SLOT];
+    d->limit_low   = (uint16_t)(limit & 0xFFFF);
+    d->base_low    = (uint16_t)(base & 0xFFFF);
+    d->base_mid    = (uint8_t)((base >> 16) & 0xFF);
+    d->access      = ACCESS_TSS;
+    d->flags_limit = (uint8_t)((limit >> 16) & 0x0F);   /* byte granularity */
+    d->base_high   = (uint8_t)((base >> 24) & 0xFF);
+    d->base_upper  = (uint32_t)((base >> 32) & 0xFFFFFFFF);
+    d->reserved    = 0;
 }
 
 void gdt_init(void) {
@@ -84,6 +115,11 @@ void gdt_init(void) {
     gdt_set_gate(4,
                  ACCESS_PRESENT | ACCESS_RING3 | ACCESS_SEGMENT | ACCESS_RW,
                  FLAG_GRAN | FLAG_DB);
+
+    /* 0x28 - TSS descriptor (slots 5..6): zeroed here, filled by tss_init()
+     * once the TSS itself exists. A zero (not-present) descriptor is valid. */
+    gdt[GDT_TSS_SLOT]     = (struct gdt_entry){0};
+    gdt[GDT_TSS_SLOT + 1] = (struct gdt_entry){0};
 
     gdtr.limit = (uint16_t)(sizeof(gdt) - 1);
     gdtr.base  = (uint64_t)&gdt;

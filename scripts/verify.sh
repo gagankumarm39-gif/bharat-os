@@ -88,6 +88,22 @@ else
     PASS=0
 fi
 
+# Stage 2 (2/6): TSS+IST loaded and LTR succeeded (a bad TSS descriptor #GPs).
+if grep -q "\[cpu\] TSS + IST loaded" "$SERIAL_LOG"; then
+    echo "[PASS] kernel TSS + IST loaded (LTR succeeded)"
+else
+    echo "[FAIL] serial console did not contain '[cpu] TSS + IST loaded'"
+    PASS=0
+fi
+
+# Stage 2 (2/6): IDT installed with exception gates (lidt survived).
+if grep -q "\[cpu\] IDT loaded" "$SERIAL_LOG"; then
+    echo "[PASS] kernel IDT loaded (32 exception vectors)"
+else
+    echo "[FAIL] serial console did not contain '[cpu] IDT loaded'"
+    PASS=0
+fi
+
 if [ -f "$SHOT" ]; then
     # Count distinct non-black bytes in the PPM body as a proxy for "drew something".
     NONBLACK=$(python3 - "$SHOT" <<'PY'
