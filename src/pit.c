@@ -9,6 +9,7 @@
 
 #include "pit.h"
 #include "io.h"
+#include "interrupts.h"
 
 #define PIT_CH0_DATA 0x40       /* channel 0 data port                     */
 #define PIT_COMMAND  0x43       /* mode/command register                   */
@@ -18,6 +19,12 @@
 #define PIT_INIT_CMD 0x36
 
 static volatile uint64_t tick_count = 0;
+
+/* IRQ0 handler, invoked by the interrupt framework on every PIT tick. */
+static void pit_irq(struct registers *r) {
+    (void)r;
+    tick_count++;
+}
 
 void pit_init(uint32_t hz) {
     uint32_t divisor = PIT_BASE_HZ / hz;
@@ -29,10 +36,9 @@ void pit_init(uint32_t hz) {
     outb(PIT_COMMAND, PIT_INIT_CMD);
     outb(PIT_CH0_DATA, (uint8_t)(divisor & 0xFF));         /* low byte  */
     outb(PIT_CH0_DATA, (uint8_t)((divisor >> 8) & 0xFF));  /* high byte */
-}
 
-void pit_tick(void) {
-    tick_count++;
+    /* Register with the IRQ framework, which also unmasks IRQ0. */
+    irq_install_handler(0, pit_irq);
 }
 
 uint64_t pit_ticks(void) {

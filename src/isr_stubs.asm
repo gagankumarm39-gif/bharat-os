@@ -59,14 +59,33 @@ ISR_ERR   29
 ISR_ERR   30
 ISR_NOERR 31
 
-; Hardware IRQ0 (PIT), remapped to vector 32. Direct-wired for Stage 2 (4/6);
-; the full set of IRQ stubs arrives with the interrupt framework (5/6). The
-; PIC never pushes an error code, so push a dummy 0 to keep the frame uniform.
-global irq0
-irq0:
+; Hardware IRQ stubs 0..15, remapped to vectors 32..47. The PIC never pushes an
+; error code, so each pushes a dummy 0 to keep the frame identical to the
+; exception stubs.
+%macro IRQ 1
+global irq%1
+irq%1:
     push qword 0            ; dummy error code
-    push qword 32           ; vector number (IRQ0 -> 0x20)
+    push qword (32 + %1)    ; vector number (IRQ%1)
     jmp isr_common
+%endmacro
+
+IRQ 0
+IRQ 1
+IRQ 2
+IRQ 3
+IRQ 4
+IRQ 5
+IRQ 6
+IRQ 7
+IRQ 8
+IRQ 9
+IRQ 10
+IRQ 11
+IRQ 12
+IRQ 13
+IRQ 14
+IRQ 15
 
 ; Common tail: build struct registers on the stack, dispatch, unwind, IRETQ.
 isr_common:
@@ -109,7 +128,7 @@ isr_common:
     add rsp, 16             ; discard vector + error code
     iretq
 
-; Table of stub entry points, consumed by idt_init() to fill the IDT.
+; Tables of stub entry points, consumed by idt_init() to fill the IDT.
 section .data
 global isr_stub_table
 isr_stub_table:
@@ -117,6 +136,14 @@ isr_stub_table:
 %rep 32
     dq isr %+ vec
 %assign vec vec+1
+%endrep
+
+global irq_stub_table
+irq_stub_table:
+%assign n 0
+%rep 16
+    dq irq %+ n
+%assign n n+1
 %endrep
 
 ; Non-executable stack note (keeps the linker warning-clean).

@@ -23,6 +23,7 @@
 #include "idt.h"
 #include "pic.h"
 #include "pit.h"
+#include "interrupts.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -131,12 +132,12 @@ void kmain(void) {
     kprintf("[boot] kprintf: str=%s char=%c pct=%% width=[%5d] size=%zu\n",
             "ok", '!', 42, sizeof(void *));
 
-    /* Stage 2 (4/6): start the PIT, unmask ONLY IRQ0, then enable interrupts.
-     * This is the first live hardware interrupt in Bharat OS. */
+    /* Stage 2 (4/6 + 5/6): start the PIT - which registers its IRQ0 handler
+     * through the interrupt framework and unmasks the line - then enable
+     * interrupts. This is the first live hardware interrupt in Bharat OS. */
     pit_init(PIT_FREQUENCY);
     kprintf("[time] PIT initialised at %u Hz (IRQ0)\n", PIT_FREQUENCY);
-    pic_clear_mask(0);
-    __asm__ volatile("sti");
+    irq_enable();
     console_puts("[irq] interrupts enabled (sti); IRQ0 unmasked\n");
 
     /* Prove IRQ0 is firing: sample the tick counter, hlt until the timer has

@@ -18,11 +18,9 @@
 /* Kernel tick rate in Hz (100 Hz => one tick every 10 ms). */
 #define PIT_FREQUENCY 100
 
-/* Program PIT channel 0 to raise IRQ0 at `hz` ticks per second. */
+/* Program PIT channel 0 to raise IRQ0 at `hz` ticks per second, and register
+ * the IRQ0 handler with the interrupt framework (which unmasks the line). */
 void pit_init(uint32_t hz);
-
-/* Advance the tick counter. Called from the IRQ0 handler only. */
-void pit_tick(void);
 
 /* Current monotonic tick count since pit_init(). */
 uint64_t pit_ticks(void);

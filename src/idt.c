@@ -32,12 +32,10 @@ struct idt_ptr {
 static struct idt_entry idt[IDT_ENTRIES];
 static struct idt_ptr   idtr;
 
-/* 32 exception stub entry points, defined in isr_stubs.asm. */
+/* Stub entry-point tables, defined in isr_stubs.asm: 32 exception stubs
+ * (vectors 0..31) and 16 IRQ stubs (vectors 32..47). */
 extern uint64_t isr_stub_table[];
-
-/* IRQ0 (PIT) stub, defined in isr_stubs.asm. Direct-wired until the interrupt
- * framework (5/6) generalises IRQ gate installation. */
-extern void irq0(void);
+extern uint64_t irq_stub_table[];
 
 static void idt_set_gate(int vec, uint64_t handler, uint8_t ist,
                          uint8_t type_attr) {
@@ -61,8 +59,10 @@ void idt_init(void) {
         idt_set_gate(i, isr_stub_table[i], ist, GATE_INTERRUPT);
     }
 
-    /* Vector 32: IRQ0 (PIT). The only hardware IRQ wired at this stage. */
-    idt_set_gate(32, (uint64_t)(uintptr_t)irq0, 0, GATE_INTERRUPT);
+    /* Vectors 32..47: hardware IRQ lines. Handlers are registered (and lines
+     * unmasked) on demand through the IRQ framework (interrupts.c). */
+    for (int i = 0; i < 16; i++)
+        idt_set_gate(32 + i, irq_stub_table[i], 0, GATE_INTERRUPT);
 
     idtr.limit = (uint16_t)(sizeof(idt) - 1);
     idtr.base  = (uint64_t)&idt;
