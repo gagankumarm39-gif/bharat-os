@@ -21,6 +21,7 @@
 #include "gdt.h"
 #include "tss.h"
 #include "idt.h"
+#include "pic.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -80,6 +81,13 @@ void kmain(void) {
     console_puts("[cpu] TSS + IST loaded (IST1 for #DF)\n");
     idt_init();
     console_puts("[cpu] IDT loaded (32 exception vectors)\n");
+
+    /* Stage 2 (3/6): remap the 8259 PICs clear of the exception vectors and
+     * mask every IRQ. Interrupts stay disabled - the PIT (4/6) is the first
+     * device to unmask a line and enable them. */
+    pic_remap();
+    kprintf("[irq] PIC remapped to 0x20-0x2F, IMR=0x%04x (all masked)\n",
+            pic_get_mask());
 
     if (framebuffer_request.response != NULL &&
         framebuffer_request.response->framebuffer_count >= 1) {

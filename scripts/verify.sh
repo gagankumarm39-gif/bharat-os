@@ -104,6 +104,14 @@ else
     PASS=0
 fi
 
+# Stage 2 (3/6): PICs remapped to 0x20-0x2F with every IRQ masked (IMR=0xffff).
+if grep -q "\[irq\] PIC remapped to 0x20-0x2F, IMR=0xffff" "$SERIAL_LOG"; then
+    echo "[PASS] 8259 PIC remapped to 0x20-0x2F, all IRQs masked"
+else
+    echo "[FAIL] serial console did not confirm PIC remap (IMR=0xffff)"
+    PASS=0
+fi
+
 if [ -f "$SHOT" ]; then
     # Count distinct non-black bytes in the PPM body as a proxy for "drew something".
     NONBLACK=$(python3 - "$SHOT" <<'PY'
