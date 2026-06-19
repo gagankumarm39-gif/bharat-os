@@ -67,14 +67,43 @@ the `-DPANIC_TEST` build confirms the panic path.
 
 ---
 
-## Upcoming (NOT started — gated behind verified Stage 1)
+## Stage 2 — CPU control & interrupts (GDT · TSS/IST · IDT · exceptions · PIC · PIT · IRQ framework) ✅
 
-> Note: earlier drafts numbered GDT/IDT as "Stage 1"; renumbered below so Stage 1
-> is the core-I/O milestone above (matches the commit history and architecture doc).
+Goal: take ownership of the CPU's protection and interrupt machinery from
+Limine, catch faults instead of triple-faulting, and stand up a reusable
+hardware-interrupt path with a working timer tick.
+
+| Step | Item                                                      | Commit    | Status |
+| ---- | --------------------------------------------------------- | --------- | ------ |
+| 1/6  | `io.h` port helpers + flat ring-0 **GDT** + NASM build     | `9bbbef3` | ✅     |
+| 2/6  | **TSS + IST**, **IDT**, exception ISR stubs + dispatch,    | `62835f5` | ✅     |
+|      | `-DEXCEPTION_TEST` fault injection                          |           |        |
+| 3/6  | **8259 PIC remap** (0x20–0x2F), mask/EOI, spurious detect  | `11faaf1` | ✅     |
+| 4/6  | **PIT @100 Hz**, IRQ0 handler, tick counter, `sti`         | `060df1e` | ✅     |
+| 5/6  | **Interrupt framework** (registration table + dispatch),   | `0bb6df4` | ✅     |
+|      | refactor PIT onto it                                        |           |        |
+| 6/6  | Documentation (this update)                                 | —         | ✅     |
+
+**Interrupt path:** `irq0..irq15` stubs (`isr_stubs.asm`) → `isr_handler()` →
+`irq_dispatch()` → registered handler → EOI. CPU exceptions (vectors 0–31) take
+a separate fatal path: stub → `isr_handler()` → register dump → `panic()`.
+Selector layout: null, kernel code `0x08`, kernel data `0x10`, user code `0x18`,
+user data `0x20` (reserved), TSS `0x28`. `#DF` runs on IST1.
+
+Verified in QEMU: warning-clean build; `scripts/verify.sh` passes all checks
+(banner, GDT, TSS+IST, IDT, PIC remap, PIT init, `sti`, tick counter A→B
+advance, framebuffer); `-DEXCEPTION_TEST` confirms divide-by-zero (#DE) traps
+and panics, with the timer still running.
+
+New modules: `io.h`, `gdt.[ch]` + `gdt_flush.asm`, `tss.[ch]`, `idt.[ch]`,
+`isr.[ch]` + `isr_stubs.asm`, `pic.[ch]`, `pit.[ch]`, `interrupts.[ch]`.
+
+---
+
+## Upcoming (NOT started — gated behind verified Stage 2)
 
 | Stage | Item                                   | Status |
 | ----- | -------------------------------------- | ------ |
-| 2     | GDT / IDT / interrupts                 | ⬜     |
 | 3     | Physical & virtual memory management   | ⬜     |
 | 4     | Kernel heap                            | ⬜     |
 | 5     | Scheduling / tasks                     | ⬜     |
@@ -82,4 +111,4 @@ the `-DPANIC_TEST` build confirms the panic path.
 | 7     | Networking                             | ⬜     |
 | 8     | GUI                                    | ⬜     |
 
-These remain untouched until the Stage 1 milestone is verified and signed off.
+These remain untouched until the Stage 2 milestone is verified and signed off.

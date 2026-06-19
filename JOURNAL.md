@@ -108,3 +108,101 @@ passes (serial banner + non-blank framebuffer). Output path is
 ### Next
 Stage 2 (GDT / IDT / interrupts) — deliberately NOT started until Stage 1 is
 signed off.
+
+---
+
+## 2026-06-19 — Stage 2: CPU control & interrupts
+
+Took ownership of the CPU's protection and interrupt machinery from Limine, in
+six verified milestones. Each was built, run through `scripts/verify.sh`, and
+committed separately; an `-DEXCEPTION_TEST` fault-injection build proved the
+trap path at every step after the IDT existed.
+
+Milestones / commits:
+
+- **1/6 `9bbbef3`** — `io.h`, GDT, NASM build integration.
+- **2/6 `62835f5`** — TSS + IST, IDT, exception stubs + dispatch, fault inject.
+- **3/6 `11faaf1`** — 8259 PIC remap, masking, EOI, spurious detection.
+- **4/6 `060df1e`** — PIT @100 Hz, IRQ0 handler, tick counter, `sti`.
+- **5/6 `0bb6df4`** — interrupt framework + IRQ registration; PIT refactor.
+- **6/6** — this documentation update.
+
+### Architecture decisions
+
+**Build: NASM integration.** Stage 2 needs hand-written assembly (segment/CS
+reload, ISR stubs). Added a `nasm -f elf64` rule to the Makefile and folded
+`src/*.asm` objects into the link. Each `.asm` ends with a
+`.note.GNU-stack` (`noexec`) section so the linker stops warning about an
+executable stack — keeps `make` warning-clean, which is a project invariant.
+
+**GDT (`gdt.[ch]` + `gdt_flush.asm`).** Limine hands us a working GDT, but the
+kernel must own one it can extend. Built a flat layout — null, kernel code
+`0x08`, kernel data `0x10`, plus reserved user code `0x18` / data `0x20` slots
+so the selector numbers never move once user mode arrives. On x86_64 the
+base/limit are ignored for code/data, so the descriptors exist only to set
+privilege and the long-mode (`L`) code flag. `CS` can't be loaded with `mov`, so
+`gdt_flush` reloads it via a far return: pop the return address, push
+`0x08`/RIP, `retfq`. A bad GDT triple-faults before the next line prints, so the
+boot is the test.
+
+**TSS + IST (`tss.[ch]`).** Long mode keeps the TSS only for stack pointers:
+`RSP0` (ring transitions, unused until user mode) and the Interrupt Stack Table.
+We route **#DF (double fault) onto IST1** — its own 16 KiB stack — so a corrupt
+or overflowed kernel stack can still report instead of triple-faulting while
+pushing the fault frame. The 16-byte TSS system descriptor lives in GDT slots
+5–6 (selector `0x28`); `gdt_set_tss()` writes it into the already-loaded GDT and
+`tss_init()` does `ltr`. Decision (per Stage 2 plan adjustment): TSS landed in
+2/6 alongside the IDT, where IST is first actually needed, not in 1/6.
+
+**IDT + exception handling (`idt.[ch]`, `isr.[ch]`, `isr_stubs.asm`).** 256-entry
+table of 64-bit interrupt gates (type `0x8E`, which clears IF on entry).
+Per-vector asm stubs normalise the frame: vectors that don't carry a CPU error
+code push a dummy `0`, then every stub pushes its vector number and jumps to a
+common tail that saves all GP registers and calls `isr_handler(struct
+registers *)`. `struct registers` mirrors the push order exactly. For now every
+CPU exception is fatal — full register dump to serial + screen, then `panic()`.
+Proven with a divide-by-zero (`#DE`) forced in inline asm (so `-O2` can't fold
+it away): vector 0, `CS=0x08`/`SS=0x10` confirming our selectors, then panic.
+
+**PIC remap (`pic.[ch]`).** The two cascaded 8259s power up raising IRQs on
+vectors `0x08–0x0F`, which collide with the exception block. Remapped them to a
+contiguous `0x20–0x2F` (32–47) via the ICW1–ICW4 sequence (with `io_wait`
+settling) and masked every line (IMR=`0xffff`) until a handler is installed.
+Helpers: per-line mask/unmask, `pic_send_eoi` (slave-then-master for IRQ≥8),
+ISR/IRR reads via OCW3, and `pic_is_spurious()` for IRQ7/15 (no in-service bit
+⇒ don't EOI). Interrupts stayed disabled here — no line is unmasked — so this
+milestone can't regress the synchronous exception path.
+
+**PIT @100 Hz (`pit.[ch]`).** PIT channel 0, mode 3 (square wave), reload
+divisor `1193182 / 100`, output wired to IRQ0 — the first live hardware
+interrupt. A `volatile` tick counter advances in the IRQ0 handler. Proven by
+sampling the counter, `hlt`-ing until it advanced by 20 (~200 ms), and sampling
+again: a dead IRQ0 would hang forever, so the test fails loudly rather than
+lying. `verify.sh` parses both samples and requires B > A.
+
+**Interrupt framework (`interrupts.[ch]`).** Generalised the direct-wired IRQ0
+into a 16-entry handler table with one dispatch path:
+`irq_install_handler()` (records a handler and unmasks its line),
+`irq_uninstall_handler()` (mask then drop), `irq_dispatch()` (spurious filter →
+registered handler → EOI), and `irq_enable()`/`irq_disable()` wrapping
+`sti`/`cli`. The asm grew from one `irq0` stub to macro-generated `irq0..irq15`
++ an `irq_stub_table[]`; the IDT installs all 16 gates (lines masked until
+claimed). `isr_handler`'s IRQ branch now just delegates to `irq_dispatch`; the
+exception branch is untouched. The PIT was refactored onto this — `pit_init()`
+registers a static `pit_irq()` via `irq_install_handler(0, …)`. Any future
+driver (keyboard, etc.) attaches the same way instead of touching the PIC/IDT.
+
+### Issues hit & fixes
+- *Linker "executable stack" warning* from the first NASM object → added a
+  `.note.GNU-stack` `noexec` section to every `.asm` file.
+- *Commit-message heredoc mangling through nested `wsl.exe … bash -lc '…'`*
+  (an apostrophe truncated the message) → write each commit message to a temp
+  file and `git commit -F`, mirroring the Stage 0 file-not-heredoc workaround.
+
+**Result:** ✅ Verified 2026-06-19. `make` warning-clean; `scripts/verify.sh`
+passes all checks; PIT ticks advance through the framework; `-DEXCEPTION_TEST`
+still traps `#DE` and panics with the timer running. GDT/TSS/IDT/PIC all intact.
+
+### Next
+Stage 3 (physical + virtual memory management) — NOT started until Stage 2 is
+signed off. The Limine memory-map and HHDM requests are the entry point.
