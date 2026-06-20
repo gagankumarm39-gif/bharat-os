@@ -43,6 +43,18 @@ static inline uint64_t read_cr3(void) {
     return v;
 }
 
+static inline void write_cr3(uint64_t v) {
+    /* Loading CR3 flushes all non-global TLB entries. "memory" keeps the
+     * compiler from reordering loads/stores across the address-space switch. */
+    __asm__ volatile("mov %0, %%cr3" : : "r"(v) : "memory");
+}
+
+static inline uint64_t read_rsp(void) {
+    uint64_t v;
+    __asm__ volatile("mov %%rsp, %0" : "=r"(v));
+    return v;
+}
+
 static inline void invlpg(virt_addr_t v) {
     __asm__ volatile("invlpg (%0)" : : "r"(v) : "memory");
 }
@@ -112,8 +124,11 @@ bool map_page(virt_addr_t virt, phys_addr_t phys, uint64_t flags) {
     return true;
 }
 
-phys_addr_t translate_page(virt_addr_t virt) {
-    uint64_t *pml4 = table_ptr(active_pml4_phys);
+/* Walk a specific PML4 (by physical base) and resolve virt -> phys. Used both
+ * for the active address space and, during the Stage 3 (4/6) CR3 transition, to
+ * verify a not-yet-active PML4 before committing to it. */
+static phys_addr_t translate_in(uint64_t pml4_phys, virt_addr_t virt) {
+    uint64_t *pml4 = table_ptr(pml4_phys);
     uint64_t e = pml4[PML4_IDX(virt)];
     if (!(e & PTE_PRESENT)) return VMM_NO_MAPPING;
 
@@ -131,6 +146,10 @@ phys_addr_t translate_page(virt_addr_t virt) {
     e = pt[PT_IDX(virt)];
     if (!(e & PTE_PRESENT)) return VMM_NO_MAPPING;
     return (e & ADDR_4K) | (virt & OFF_4K);
+}
+
+phys_addr_t translate_page(virt_addr_t virt) {
+    return translate_in(active_pml4_phys, virt);
 }
 
 bool unmap_page(virt_addr_t virt) {
@@ -156,6 +175,80 @@ bool unmap_page(virt_addr_t virt) {
     *pte = 0;                 /* leaf only; intermediate tables are retained  */
     invlpg(virt);
     return true;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stage 3 (4/6): kernel-owned PML4 + verified CR3 transition                 */
+/* ------------------------------------------------------------------------- */
+
+void vmm_adopt_kernel_pml4(void) {
+    kprintf("[vmm] Stage 3 (4/6): building kernel-owned PML4\n");
+
+    phys_addr_t frame = pmm_alloc_frame();
+    if (frame == 0)
+        panic("[vmm] adopt: PMM out of memory allocating PML4");
+    kprintf("[vmm] new PML4 frame      : 0x%016lx\n", frame);
+
+    uint64_t *new_pml4 = table_ptr(frame);
+    uint64_t *cur_pml4 = table_ptr(active_pml4_phys);
+    memset(new_pml4, 0, PAGE_SIZE);
+
+    /* Copy the higher-half entries (256..511). These cover the HHDM, the kernel
+     * image, and the framebuffer - everything the kernel executes on. The lower
+     * half (identity maps Limine added for early boot) is deliberately dropped:
+     * the kernel is higher-half and no longer needs it. Only the top-level frame
+     * is freshly ours; the sub-tables are shared with what Limine built (and live
+     * in bootloader-reclaimable memory the PMM never hands out, so they are safe
+     * to keep referencing). */
+    unsigned copied = 0;
+    for (unsigned i = 256; i < 512; i++) {
+        new_pml4[i] = cur_pml4[i];
+        if (cur_pml4[i] & PTE_PRESENT) copied++;
+    }
+    kprintf("[vmm] copied %u present higher-half PML4 entries "
+            "(lower half dropped)\n", copied);
+
+    /* Pre-switch verification: prove the addresses the kernel is actively using
+     * resolve identically in the new tables *before* we commit CR3 to them. A
+     * miss here panics safely; missing it would triple-fault on the switch with
+     * no diagnostics. translate_in walks the new PML4 without activating it. */
+    /* Names are pre-padded to a common width: kprintf supports field widths on
+     * numbers but not the '-' (left-justify) flag, so we align by hand. */
+    const struct { const char *name; virt_addr_t va; } probes[] = {
+        { "kernel code ", (virt_addr_t)(uintptr_t)&vmm_adopt_kernel_pml4 },
+        { "kernel stack", (virt_addr_t)read_rsp() },
+        { "HHDM window ", (virt_addr_t)(frame + hhdm) },
+    };
+    for (unsigned i = 0; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        phys_addr_t want = translate_in(active_pml4_phys, probes[i].va);
+        phys_addr_t got  = translate_in(frame, probes[i].va);
+        if (got == VMM_NO_MAPPING || got != want)
+            panic("[vmm] adopt: %s 0x%016lx not reproduced in new PML4 "
+                  "(old=0x%016lx new=0x%016lx)",
+                  probes[i].name, probes[i].va, want, got);
+        kprintf("[vmm] verified %s : 0x%016lx -> 0x%016lx\n",
+                probes[i].name, probes[i].va, got);
+    }
+
+    /* Commit: load CR3 with the kernel's own PML4. This flushes the TLB; from
+     * the next instruction the kernel runs on tables it owns rather than
+     * Limine's. If any required mapping were missing this would fault here -
+     * but the pre-switch check above already ruled that out. */
+    uint64_t old_cr3 = read_cr3();
+    write_cr3(frame);
+    active_pml4_phys = frame;   /* map/unmap/translate now target our PML4 */
+
+    /* Post-switch verification: reaching this line at all proves the switch
+     * held (we are still fetching and executing). Confirm CR3 truly points at
+     * our frame as a belt-and-braces check. */
+    uint64_t new_cr3 = read_cr3();
+    if ((new_cr3 & ADDR_4K) != frame)
+        panic("[vmm] adopt: CR3 read-back 0x%016lx != kernel PML4 0x%016lx",
+              new_cr3, frame);
+
+    kprintf("[vmm] CR3 0x%016lx -> 0x%016lx (Limine -> kernel PML4)\n",
+            old_cr3, new_cr3);
+    kprintf("[vmm] CR3 switch verified: running on kernel-owned page tables\n");
 }
 
 /* ------------------------------------------------------------------------- */

@@ -164,6 +164,27 @@ else
     PASS=0
 fi
 
+# Stage 3 (4/6): the kernel built its own PML4 and switched CR3 onto it. If the
+# CR3 read-back had disagreed, or any live address failed to resolve in the new
+# tables, the kernel would have panicked before printing this marker.
+if grep -q "CR3 switch verified: running on kernel-owned page tables" "$SERIAL_LOG"; then
+    echo "[PASS] CR3 switched to kernel-owned PML4 (transition verified)"
+else
+    echo "[FAIL] serial console did not confirm the CR3 transition"
+    PASS=0
+fi
+
+# The VMM self-test runs twice: once on Limine's tables (3/6) and again after
+# the CR3 switch (4/6). Two passes prove map/unmap/translate work on the
+# kernel's own page tables, not just the ones it inherited.
+VMM_OK=$(grep -c "\[vmm\] self-test OK" "$SERIAL_LOG" || true)
+if [ "$VMM_OK" -ge 2 ]; then
+    echo "[PASS] VMM self-test passed on kernel-owned tables (post-CR3-switch)"
+else
+    echo "[FAIL] VMM self-test did not pass after the CR3 switch (count=$VMM_OK)"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."

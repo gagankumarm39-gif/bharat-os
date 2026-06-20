@@ -36,6 +36,17 @@ typedef uint64_t virt_addr_t;
 /* Read and record the active CR3 / PML4 and the HHDM offset. No CR3 switch. */
 void vmm_init(void);
 
+/* Stage 3 (4/6): stop borrowing Limine's page tables. Build a kernel-owned
+ * PML4 in a fresh PMM frame, inheriting the higher-half mappings the kernel
+ * executes on (HHDM, kernel image, framebuffer) and dropping Limine's
+ * lower-half identity maps. Before committing, walk the new tables and prove
+ * every address the kernel is actively using (its code, its stack, the HHDM)
+ * resolves identically - a miss panics safely instead of triple-faulting on
+ * the switch. Then load CR3 with the new PML4, confirm the switch via a CR3
+ * read-back, and repoint the map/unmap/translate APIs onto it. Panics on OOM
+ * or any verification failure. Call once, after vmm_init() + vmm_selftest(). */
+void vmm_adopt_kernel_pml4(void);
+
 /* Map one 4 KiB page: virt -> phys with the given PTE flags (PTE_PRESENT is
  * added automatically). Allocates any missing intermediate tables from the
  * PMM. Returns false on OOM or if virt is already mapped (caller must unmap

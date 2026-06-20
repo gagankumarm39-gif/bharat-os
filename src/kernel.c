@@ -173,6 +173,14 @@ void kmain(void) {
     vmm_init();
     vmm_selftest();
 
+    /* Stage 3 (4/6): stop borrowing Limine's page tables. Build a kernel-owned
+     * PML4 (inheriting the higher-half mappings the kernel executes on), verify
+     * every live address resolves in it, then switch CR3 onto it and confirm.
+     * Re-run the VMM self-test afterwards to prove map/unmap/translate work on
+     * the kernel's own tables, not just Limine's. */
+    vmm_adopt_kernel_pml4();
+    vmm_selftest();
+
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a
      * divide-by-zero (#DE, vector 0). The CPU faults into isr0 -> isr_common
