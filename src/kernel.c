@@ -26,6 +26,7 @@
 #include "interrupts.h"
 #include "mem.h"
 #include "pmm.h"
+#include "vmm.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -165,6 +166,12 @@ void kmain(void) {
      * OS - still physical-only; no page tables, VMM, or heap yet. */
     pmm_init();
     pmm_selftest();
+
+    /* Stage 3 (3/6): VMM scaffolding. Read the active CR3 and expose
+     * map/unmap/translate over Limine's live 4-level tables (no CR3 switch),
+     * then self-test a map -> write -> translate -> unmap round-trip. */
+    vmm_init();
+    vmm_selftest();
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a
