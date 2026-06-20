@@ -25,6 +25,7 @@
 #include "pit.h"
 #include "interrupts.h"
 #include "mem.h"
+#include "pmm.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -157,6 +158,13 @@ void kmain(void) {
      * the ground truth the physical and virtual memory managers build on; for
      * now we only parse and report it (no allocation yet). */
     mem_init();
+
+    /* Stage 3 (2/6): bring up the bitmap physical memory manager over that
+     * map, then run its self-test (alloc several frames, prove the free count
+     * falls and is restored on free). This is the first allocator in Bharat
+     * OS - still physical-only; no page tables, VMM, or heap yet. */
+    pmm_init();
+    pmm_selftest();
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a

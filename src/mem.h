@@ -30,4 +30,10 @@ void mem_init(void);
 /* The populated snapshot. Valid only after mem_init() has run. */
 const struct mem_info *mem_get_info(void);
 
+/* The raw Limine memory map, for consumers (the PMM) that need to walk the
+ * individual regions rather than the summary. NULL before mem_init(); forward-
+ * declared so this header stays independent of limine.h. */
+struct limine_memmap_response;
+const struct limine_memmap_response *mem_memmap(void);
+
 #endif /* BHARAT_MEM_H */

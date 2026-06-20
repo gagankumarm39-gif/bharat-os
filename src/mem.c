@@ -127,3 +127,7 @@ void mem_init(void) {
 const struct mem_info *mem_get_info(void) {
     return &info;
 }
+
+const struct limine_memmap_response *mem_memmap(void) {
+    return memmap_request.response;
+}
