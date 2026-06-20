@@ -24,6 +24,7 @@
 #include "pic.h"
 #include "pit.h"
 #include "interrupts.h"
+#include "mem.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -150,6 +151,12 @@ void kmain(void) {
     while (pit_ticks() - start < 20)
         __asm__ volatile("hlt");
     kprintf("[time] tick sample B: %lu (IRQ0 firing)\n", pit_ticks());
+
+    /* Stage 3 (1/6): take in the physical memory picture from Limine - the
+     * memory map, the HHDM offset, and the kernel's phys/virt base. This is
+     * the ground truth the physical and virtual memory managers build on; for
+     * now we only parse and report it (no allocation yet). */
+    mem_init();
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a
