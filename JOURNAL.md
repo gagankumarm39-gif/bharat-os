@@ -206,3 +206,139 @@ still traps `#DE` and panics with the timer running. GDT/TSS/IDT/PIC all intact.
 ### Next
 Stage 3 (physical + virtual memory management) — NOT started until Stage 2 is
 signed off. The Limine memory-map and HHDM requests are the entry point.
+
+---
+
+## 2026-06-20 / 06-21 — Stage 3: physical & virtual memory management
+
+Took ownership of memory from Limine in six verified milestones: read the
+firmware memory map, stand up a frame allocator, build a paging API, switch onto
+a kernel-owned PML4, and add a dedicated page-fault handler with a proven
+recovery path. Each milestone was built warning-clean, run through
+`scripts/verify.sh`, and committed separately.
+
+Milestones / commits:
+
+- **1/6 `94d1120`** — memory-map intake (`mem.[ch]`): Limine memmap + HHDM +
+  kernel-address requests, validation, RAM totals.
+- **2/6 `d7ad5f4`** — bitmap physical memory manager (`pmm.[ch]`) + self-test.
+- **3/6 `ed6b434`** — VMM scaffolding (`vmm.[ch]`): `map`/`unmap`/`translate`
+  over Limine's live tables + round-trip self-test.
+- **4/6 `3770db7`** — kernel-owned PML4 + verified CR3 transition.
+- **5/6 `c5a5492`** — dedicated #PF handler, VMM diagnostics, recoverable
+  page-fault self-test.
+- **6/6** — this documentation update.
+
+### Architecture decisions
+
+**Memory-map intake (`mem.[ch]`).** Declared the three Limine requests the
+memory managers depend on — `memmap`, `hhdm`, and `kernel_address` — in the
+`.limine_requests` section (the linker groups the section regardless of which
+TU they live in, so they need not sit in `kernel.c`). `mem_init()` validates all
+three responses (missing ⇒ `panic`), records the HHDM offset and the kernel's
+phys/virt base, then walks the map once to total RAM and find the highest usable
+address. "Total RAM" counts only entry types that back real DRAM (usable,
+bootloader/ACPI-reclaimable, ACPI NVS, kernel-and-modules); RESERVED,
+BAD_MEMORY, and the framebuffer aperture are address space, not memory, and are
+excluded — otherwise a multi-GiB high PCI hole inflates the total far past
+installed RAM. No allocation here: this milestone only establishes (and proves
+we can read) the ground truth everything else stands on.
+
+**Bitmap PMM (`pmm.[ch]`).** One bit per 4 KiB frame from physical 0 to the
+highest usable address; a set bit means *used*. Bring-up: (1) size the bitmap
+from the managed span; (2) place it in the first usable region large enough to
+hold it, addressed through the HHDM; (3) start all-ones, then clear bits only
+for frames inside USABLE regions — so the kernel image, firmware/ACPI ranges,
+MMIO apertures, and bootloader-reclaimable memory stay reserved *by
+construction*, never freed; (4) re-mark the bitmap's own frames used so the
+allocator can't hand out the memory it stands on. `pmm_alloc_frame()` is a
+forward scan from a "next free" hint with wrap-around; `pmm_free_frame()` is
+O(1) and rewinds the hint so low frames are reused first (with alignment,
+double-free, and out-of-range guards that panic). A bring-up assertion confirms
+the kernel image frame is *not* allocatable. The self-test allocates 8 frames,
+proves they are distinct and the free count drops by 8, frees them, proves the
+count is restored, and confirms a fresh alloc reuses a just-freed frame.
+
+**VMM APIs (`vmm.[ch]`).** Paging operations over the 4-level hierarchy Limine
+already built — initially on the *active* address space, no CR3 switch.
+`vmm_init()` reads CR3 to find the live PML4 and records the HHDM offset; every
+table is a 4 KiB frame of 512 entries reached at `phys + hhdm`, so we edit live
+tables without identity maps. `map_page()` walks PML4→PDPT→PD→PT, allocating any
+missing intermediate table from the PMM (`ensure_table`, zeroed, linked present+
+writable), and writes the leaf PTE with caller flags (`PTE_HUGE` masked off a
+4 KiB leaf; refuses a silent remap). `unmap_page()` clears the leaf only and
+`invlpg`s it (intermediate tables are retained as permanent kernel address
+space). `translate_page()` resolves virt→phys, honouring 1 GiB/2 MiB huge pages
+en route. The self-test does a map → write-through-VA → confirm via the HHDM
+view → `translate` (with and without an offset) → unmap → confirm translation
+now fails.
+
+**Kernel-owned PML4 + CR3 transition (4/6).** Stopped borrowing Limine's tables.
+`vmm_adopt_kernel_pml4()` allocates a fresh PML4 frame and copies the
+higher-half entries (256..511) — HHDM, kernel image, framebuffer: everything the
+kernel executes on — while deliberately dropping the lower-half identity maps
+Limine added for early boot. Only the top-level frame is freshly ours; the
+sub-tables are shared with Limine's (they live in bootloader-reclaimable memory
+the PMM never hands out, so they stay valid). The key safety move is
+**pre-switch verification**: walk the new PML4 *without activating it*
+(`translate_in` on its physical base) and prove the kernel's live addresses —
+its code, its current stack, the HHDM window — resolve identically to the old
+tables. A miss panics with diagnostics instead of triple-faulting on the switch.
+Only then load CR3; reaching the next instruction proves the switch held, and a
+CR3 read-back confirms it points at our frame. The map/unmap/translate APIs are
+repointed onto the new PML4, and the VMM self-test is re-run to prove they work
+on the kernel's own tables, not just Limine's.
+
+**Page-fault handler + recovery (5/6).** Vector 14 branches out of the generic
+fatal exception path to `vmm_handle_page_fault()`, which reads CR2 (the faulting
+linear address), decodes the error code into its five bits
+(present / write / user / reserved-bit / instr-fetch), and dumps CR2, the
+decoded bits, CR3 and RIP. Two outcomes: a real fault has no demand-paging,
+heap, or user mode to service it, so it is unrecoverable and panics; the boot
+self-test arms a **one-shot recovery channel** (volatile flags, since the
+handler is reached asynchronously via the faulting instruction). `vmm_fault_test()`
+maps a frame and confirms access, unmaps and frees it, records the expected CR2
+and error bits, then deliberately writes the now-unmapped page. The handler
+verifies CR2 and the decoded bits match, allocates a frame, maps it, and
+returns — `isr_common` restores registers and `IRETQ` re-runs the faulting
+write, which now succeeds. The test then confirms the readback, tears down the
+mapping, and a post-fault PIT check proves the timer kept ticking through the
+fault.
+
+### Issues hit & fixes
+
+- *`-Wformat` warning at `src/vmm.c:392` (5/6 build)* — the recovery log printed
+  `cr2 & ADDR_4K` with `%016lx`, but `ADDR_4K` is an `ull` literal, so the `&`
+  widened the expression to `long long unsigned int`. Fixed type-safely by
+  casting the argument back to `uint64_t` (`(uint64_t)(cr2 & ADDR_4K)`) to match
+  the existing `%lx` — consistent with every other 64-bit address print in the
+  file. No warning suppression, `-Wformat` left on.
+- *`verify.sh` lost its executable bit* (mode `100755`→`100644`, from a
+  Windows-side edit over the WSL UNC path) — restored with `chmod +x` so
+  `./scripts/verify.sh` runs without "Permission denied"; the mode change is no
+  longer in the diff.
+
+### Verification results
+
+`make` warning-clean (default and `-DEXCEPTION_TEST`); ISO built.
+`scripts/verify.sh` passes every check:
+
+- serial banner; GDT / TSS+IST / IDT loaded; PIC remapped; PIT @100 Hz; `sti`;
+  tick counter A→B advanced; framebuffer drawn (Stage 0–2 regression set).
+- PMM self-test OK (8 frames distinct, free count drops by 8 and restores,
+  re-alloc reuses a freed frame).
+- VMM round-trip self-test OK on Limine's tables, then again after the switch.
+- CR3 switched to the kernel-owned PML4 (transition verified).
+- Dedicated #PF handler fired on the injected fault; CR2 matched; decoded
+  error bits correct; #PF recovered and the faulting access retried.
+- PIT still firing after the #PF (`40 -> 50`).
+- `-DEXCEPTION_TEST` still traps `#DE` (vector 0) and panics — the new #PF
+  branch did not disturb the generic exception path.
+
+**Result:** ✅ Verified 2026-06-21. Bharat OS now owns its physical and virtual
+memory: frame allocator, paging API, kernel-owned CR3, and a recoverable
+page-fault path, all proven on every boot.
+
+### Next
+Stage 4 (kernel heap / `kmalloc`) — NOT started until Stage 3 is signed off. The
+PMM + VMM stand up the frames and mappings a heap allocator will carve.

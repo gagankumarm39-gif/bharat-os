@@ -100,15 +100,60 @@ New modules: `io.h`, `gdt.[ch]` + `gdt_flush.asm`, `tss.[ch]`, `idt.[ch]`,
 
 ---
 
-## Upcoming (NOT started — gated behind verified Stage 2)
+## Stage 3 — Physical & virtual memory management (memmap intake · bitmap PMM · VMM · kernel CR3 · #PF handler) ✅
+
+Goal: take ownership of physical and virtual memory from Limine — read the
+firmware memory map, stand up a frame allocator, build a paging API over the
+4-level tables, switch onto a kernel-owned PML4, and add a dedicated page-fault
+handler with a proven recovery path.
+
+| Step | Item                                                       | Commit    | Status |
+| ---- | ---------------------------------------------------------- | --------- | ------ |
+| 1/6  | **Memory-map intake** — Limine memmap/HHDM/kernel-address  | `94d1120` | ✅     |
+|      | requests, validation, RAM totals (`mem.[ch]`)              |           |        |
+| 2/6  | **Bitmap PMM** — frame allocator + self-test (`pmm.[ch]`)  | `d7ad5f4` | ✅     |
+| 3/6  | **VMM APIs** — `map`/`unmap`/`translate` over live tables  | `ed6b434` | ✅     |
+|      | + round-trip self-test (`vmm.[ch]`)                        |           |        |
+| 4/6  | **Kernel-owned PML4** + verified **CR3 transition**        | `3770db7` | ✅     |
+| 5/6  | **Page-fault (#PF) handler** + diagnostics + recoverable   | `c5a5492` | ✅     |
+|      | self-test                                                  |           |        |
+| 6/6  | Documentation (this update)                                | —         | ✅     |
+
+**Memory bring-up order** (in `kmain`): `mem_init()` → `pmm_init()` +
+`pmm_selftest()` → `vmm_init()` + `vmm_selftest()` → `vmm_adopt_kernel_pml4()` +
+`vmm_selftest()` (re-run on the kernel's own tables) → `vmm_fault_test()` →
+PIT-still-ticking check.
+
+**Address model.** Every physical frame and page table is reached through the
+HHDM (`phys + hhdm_offset`), so the managers edit live tables without adding
+identity maps. Frame size 4 KiB; 4-level paging splits a canonical address as
+PML4 / PDPT / PD / PT / offset. Leaf-PTE flags carry permissions
+(`PTE_WRITABLE`, `PTE_NX`, …); intermediate entries stay present + writable.
+
+**Page-fault path.** Vector 14 branches out of the generic exception handler to
+`vmm_handle_page_fault()`: it reads CR2, decodes the error code
+(present / write / user / reserved / instr-fetch), and dumps CR2 / CR3 / RIP. A
+real fault is fatal (`panic`); a one-shot armed flag lets the boot self-test
+recover (map a frame so the faulting access retries via `IRETQ`).
+
+Verified in QEMU: warning-clean build; `scripts/verify.sh` passes all checks
+(PMM self-test, VMM round-trip, CR3 transition, VMM self-test post-switch, #PF
+handler fired, CR2 + error-bits correct, #PF recovered and retried, PIT still
+ticking after the fault). The format fix at `src/vmm.c:392` (5/6) keeps the
+build warning-free under `-Wformat`.
+
+New modules: `mem.[ch]`, `pmm.[ch]`, `vmm.[ch]`.
+
+---
+
+## Upcoming (NOT started — gated behind verified Stage 3)
 
 | Stage | Item                                   | Status |
 | ----- | -------------------------------------- | ------ |
-| 3     | Physical & virtual memory management   | ⬜     |
 | 4     | Kernel heap                            | ⬜     |
 | 5     | Scheduling / tasks                     | ⬜     |
 | 6     | Filesystems                            | ⬜     |
 | 7     | Networking                             | ⬜     |
 | 8     | GUI                                    | ⬜     |
 
-These remain untouched until the Stage 2 milestone is verified and signed off.
+These remain untouched until the Stage 3 milestone is verified and signed off.
