@@ -12,6 +12,7 @@
 #include "kprintf.h"
 #include "panic.h"
 #include "interrupts.h"
+#include "vmm.h"
 
 static const char *const exception_names[32] = {
     "Divide-by-Zero (#DE)",
@@ -50,6 +51,15 @@ void isr_handler(struct registers *r) {
      * An interrupt gate already cleared IF, so this runs without nesting. */
     if (r->vector >= 32 && r->vector <= 47) {
         irq_dispatch(r);
+        return;
+    }
+
+    /* Page faults (#PF, vector 14) have their own handler: it reads CR2, decodes
+     * the error code, and emits VMM fault diagnostics. It may return (the boot
+     * self-test arms a recoverable fault) or panic (any real fault). Every other
+     * exception keeps the generic fatal path below. */
+    if (r->vector == 14) {
+        vmm_handle_page_fault(r);
         return;
     }
 

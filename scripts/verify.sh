@@ -185,6 +185,49 @@ else
     PASS=0
 fi
 
+# Stage 3 (5/6): the dedicated #PF handler fired on a deliberately-unmapped
+# access. A handler that never ran (or wrong vector wiring) would not print this.
+if grep -q "\*\*\* PAGE FAULT (#PF) \*\*\*" "$SERIAL_LOG"; then
+    echo "[PASS] dedicated #PF handler fired on the injected fault"
+else
+    echo "[FAIL] no '*** PAGE FAULT (#PF) ***' marker (handler did not fire)"
+    PASS=0
+fi
+
+# CR2 read in the handler equals the faulting address the test set up.
+if grep -q "\[pf\] test: CR2 matches expected" "$SERIAL_LOG"; then
+    echo "[PASS] CR2 matched the faulting address"
+else
+    echo "[FAIL] CR2 did not match the faulting address"
+    PASS=0
+fi
+
+# The decoded error-code bits (present/write/user/rsvd/instr) matched.
+if grep -q "\[pf\] test: error bits match expected" "$SERIAL_LOG"; then
+    echo "[PASS] decoded page-fault error bits were correct"
+else
+    echo "[FAIL] decoded page-fault error bits were wrong"
+    PASS=0
+fi
+
+# The handler healed the fault, the access retried, and the test cleaned up.
+if grep -q "\[vmm\] page-fault self-test OK" "$SERIAL_LOG"; then
+    echo "[PASS] #PF recovered and faulting access retried successfully"
+else
+    echo "[FAIL] page-fault self-test did not complete"
+    PASS=0
+fi
+
+# The PIT must keep ticking after the #PF was taken and handled.
+PFA=$(grep -oE "tick after #PF: [0-9]+ -> [0-9]+" "$SERIAL_LOG" | grep -oE "[0-9]+" | head -1)
+PFB=$(grep -oE "tick after #PF: [0-9]+ -> [0-9]+" "$SERIAL_LOG" | grep -oE "[0-9]+" | tail -1)
+if [ -n "$PFA" ] && [ -n "$PFB" ] && [ "$PFB" -gt "$PFA" ]; then
+    echo "[PASS] PIT still firing after #PF: $PFA -> $PFB"
+else
+    echo "[FAIL] PIT did not advance after #PF (A='$PFA' B='$PFB')"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."

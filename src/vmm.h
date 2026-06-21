@@ -69,4 +69,21 @@ phys_addr_t translate_page(virt_addr_t virt);
  * translation then fails. Serial marker per step; panics on any failure. */
 void vmm_selftest(void);
 
+/* Stage 3 (5/6): dedicated page-fault (#PF, vector 14) handler. Reads CR2 (the
+ * faulting linear address) and decodes the error code (present / write / user /
+ * reserved-bit / instruction-fetch), then dumps CR2, the decoded bits, CR3 and
+ * RIP. A real kernel fault is unrecoverable and panics here; the boot self-test
+ * (vmm_fault_test) arms a one-shot recovery path so it can prove the handler
+ * end to end without bringing the system down. Called from isr_handler() for
+ * vector 14; all other exceptions keep their existing fatal path. */
+struct registers;
+void vmm_handle_page_fault(struct registers *r);
+
+/* Boot self-test for the #PF path: map a frame and confirm access works, unmap
+ * it, then deliberately touch the now-unmapped address. Confirms #PF fires,
+ * that CR2 equals the faulting address, and that the decoded error bits are
+ * correct, then recovers (maps a frame so the access retries) and cleans up.
+ * Recoverable by design, so it runs on every boot like the other self-tests. */
+void vmm_fault_test(void);
+
 #endif /* BHARAT_VMM_H */

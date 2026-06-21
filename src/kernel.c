@@ -181,6 +181,23 @@ void kmain(void) {
     vmm_adopt_kernel_pml4();
     vmm_selftest();
 
+    /* Stage 3 (5/6): dedicated page-fault handling. Exercise the #PF path end
+     * to end - map a frame, access it, unmap it, then deliberately touch the
+     * unmapped page so the CPU raises #PF. The handler reads CR2, decodes the
+     * error code, confirms both match expectations, and heals the mapping so
+     * the faulting access retries. Recoverable, so the kernel boots on. */
+    vmm_fault_test();
+
+    /* The timer must still tick after taking and handling a #PF: sample, hlt
+     * until it advances, sample again. A wedged PIT would hang here forever
+     * rather than print the second value. */
+    uint64_t pf_ticks_a = pit_ticks();
+    uint64_t pf_wait = pit_ticks();
+    while (pit_ticks() - pf_wait < 10)
+        __asm__ volatile("hlt");
+    kprintf("[time] tick after #PF: %lu -> %lu (PIT still firing)\n",
+            pf_ticks_a, pit_ticks());
+
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a
      * divide-by-zero (#DE, vector 0). The CPU faults into isr0 -> isr_common

@@ -20,6 +20,15 @@
 #include "string.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "isr.h"     /* struct registers (page-fault frame) */
+
+/* Page-fault error-code bits (x86_64), pushed by the CPU for vector 14. */
+#define PF_PRESENT  (1ull << 0)   /* 0 = not-present page, 1 = protection viol. */
+#define PF_WRITE    (1ull << 1)   /* 1 = write access, 0 = read                 */
+#define PF_USER     (1ull << 2)   /* 1 = CPL 3 access, 0 = supervisor           */
+#define PF_RSVD     (1ull << 3)   /* 1 = reserved bit set in a paging structure */
+#define PF_INSTR    (1ull << 4)   /* 1 = instruction fetch (NX / SMEP)          */
+#define PF_DECODE   (PF_PRESENT | PF_WRITE | PF_USER | PF_RSVD | PF_INSTR)
 
 /* Physical-address fields and in-page offsets for each page size. */
 #define ADDR_4K  0x000FFFFFFFFFF000ull
@@ -52,6 +61,12 @@ static inline void write_cr3(uint64_t v) {
 static inline uint64_t read_rsp(void) {
     uint64_t v;
     __asm__ volatile("mov %%rsp, %0" : "=r"(v));
+    return v;
+}
+
+static inline uint64_t read_cr2(void) {
+    uint64_t v;
+    __asm__ volatile("mov %%cr2, %0" : "=r"(v));
     return v;
 }
 
@@ -312,4 +327,126 @@ void vmm_selftest(void) {
     pmm_free_frame(frame);
 
     kprintf("[vmm] self-test OK\n");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stage 3 (5/6): page-fault (#PF) handling + diagnostics                     */
+/* ------------------------------------------------------------------------- */
+
+/* One-shot recovery channel for vmm_fault_test(). The #PF handler and the test
+ * run on the same CPU but the handler is reached asynchronously (via the
+ * faulting instruction), so the compiler must not cache these across the fault:
+ * mark them volatile to force reloads on both sides. */
+static volatile bool        pf_test_armed;            /* expect a #PF next   */
+static volatile bool        pf_test_passed;           /* handler's verdict   */
+static volatile virt_addr_t pf_expect_addr;           /* expected CR2        */
+static volatile uint64_t    pf_expect_ec;             /* expected decode bits*/
+static volatile phys_addr_t pf_recovery_frame;        /* frame mapped to heal*/
+
+void vmm_handle_page_fault(struct registers *r) {
+    const uint64_t cr2 = read_cr2();         /* faulting linear address */
+    const uint64_t ec  = r->error_code;
+    const uint64_t cr3 = read_cr3();
+
+    kprintf("\n*** PAGE FAULT (#PF) ***\n");
+    kprintf("[pf] fault addr (CR2) : 0x%016lx\n", cr2);
+    kprintf("[pf] error code       : 0x%lx\n", ec);
+    kprintf("[pf]   present      : %s\n",
+            (ec & PF_PRESENT) ? "yes (protection violation)"
+                              : "no (page not present)");
+    kprintf("[pf]   write        : %s\n",
+            (ec & PF_WRITE) ? "yes (write)" : "no (read)");
+    kprintf("[pf]   user         : %s\n",
+            (ec & PF_USER) ? "yes (CPL 3)" : "no (supervisor)");
+    kprintf("[pf]   reserved-bit : %s\n", (ec & PF_RSVD) ? "yes" : "no");
+    kprintf("[pf]   instr-fetch  : %s\n", (ec & PF_INSTR) ? "yes" : "no");
+    kprintf("[pf] CR3              : 0x%016lx\n", cr3);
+    kprintf("[pf] RIP              : 0x%016lx  CS=0x%lx\n", r->rip, r->cs);
+
+    /* Production path: a page fault with no demand-paging, heap, or user mode to
+     * service it is unrecoverable. Dump diagnostics (above) and stop. */
+    if (!pf_test_armed)
+        panic("unhandled page fault at 0x%016lx (RIP 0x%016lx)", cr2, r->rip);
+
+    /* Self-test path: verify the fault matches what vmm_fault_test() set up,
+     * then heal it so the faulting instruction can be retried via IRETQ. */
+    pf_test_armed = false;                   /* disarm: only one expected fault */
+
+    bool addr_ok = (cr2 == pf_expect_addr);
+    bool ec_ok   = ((ec & PF_DECODE) == pf_expect_ec);
+    kprintf("[pf] test: CR2 %s expected 0x%016lx\n",
+            addr_ok ? "matches" : "MISMATCH vs", pf_expect_addr);
+    kprintf("[pf] test: error bits %s expected 0x%lx\n",
+            ec_ok ? "match" : "MISMATCH vs", pf_expect_ec);
+    if (!addr_ok || !ec_ok)
+        panic("[pf] page-fault self-test: CR2/error-code did not match");
+
+    phys_addr_t frame = pmm_alloc_frame();
+    if (frame == 0)
+        panic("[pf] page-fault self-test: out of memory during recovery");
+    if (!map_page(cr2 & ADDR_4K, frame, PTE_WRITABLE | PTE_NX))
+        panic("[pf] page-fault self-test: recovery map_page failed");
+
+    pf_recovery_frame = frame;
+    pf_test_passed    = true;
+    kprintf("[pf] test: recovered (mapped 0x%016lx -> 0x%016lx); retrying\n",
+            (uint64_t)(cr2 & ADDR_4K), frame);
+    /* Return -> isr_common restores registers and IRETQ re-runs the faulting
+     * instruction, which now finds the page present and succeeds. */
+}
+
+void vmm_fault_test(void) {
+    /* Same scratch VA the VMM self-test uses; it is unmapped again by now. */
+    const virt_addr_t VA      = 0xFFFFFF0000000000ull;
+    const uint64_t    PATTERN = 0xFEEDFACECAFEBEEFull;
+
+    kprintf("[vmm] Stage 3 (5/6): page-fault self-test\n");
+
+    /* 1. Map a frame and confirm normal access works. */
+    phys_addr_t frame = pmm_alloc_frame();
+    if (frame == 0)
+        panic("[vmm] pf-test: PMM out of memory");
+    if (!map_page(VA, frame, PTE_WRITABLE | PTE_NX))
+        panic("[vmm] pf-test: initial map_page failed");
+    volatile uint64_t *p = (volatile uint64_t *)VA;
+    *p = PATTERN;
+    if (*p != PATTERN)
+        panic("[vmm] pf-test: access through mapping mismatched");
+    kprintf("[pf] mapped 0x%016lx -> 0x%016lx, access OK\n", VA, frame);
+
+    /* 2. Unmap and release the frame so the next touch must fault. */
+    if (!unmap_page(VA))
+        panic("[vmm] pf-test: unmap_page failed");
+    pmm_free_frame(frame);
+    if (translate_page(VA) != VMM_NO_MAPPING)
+        panic("[vmm] pf-test: still mapped after unmap");
+    kprintf("[pf] unmapped 0x%016lx; triggering a deliberate #PF\n", VA);
+
+    /* 3. Arm the handler with what to expect, then fault. A supervisor write to
+     * a non-present page sets exactly PF_WRITE in the error code. */
+    pf_expect_addr    = VA;
+    pf_expect_ec      = PF_WRITE;   /* present=0, write=1, user=0, rsvd=0, instr=0 */
+    pf_test_passed    = false;
+    pf_recovery_frame = 0;
+    pf_test_armed     = true;
+
+    *p = PATTERN;                   /* <-- #PF; handler verifies + heals + retries */
+
+    /* 4. Control resumes here after the handler recovered and the write retried. */
+    if (pf_test_armed)
+        panic("[vmm] pf-test: expected #PF never fired");
+    if (!pf_test_passed)
+        panic("[vmm] pf-test: handler reported a verification failure");
+    if (*p != PATTERN)
+        panic("[vmm] pf-test: post-recovery readback mismatched");
+    kprintf("[pf] #PF fired, CR2/error-bits verified, recovered, retry OK\n");
+
+    /* 5. Tear down the recovery mapping/frame. */
+    if (!unmap_page(VA))
+        panic("[vmm] pf-test: cleanup unmap failed");
+    if (pf_recovery_frame != 0)
+        pmm_free_frame(pf_recovery_frame);
+    pf_recovery_frame = 0;
+
+    kprintf("[vmm] page-fault self-test OK\n");
 }
