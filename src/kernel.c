@@ -27,6 +27,7 @@
 #include "mem.h"
 #include "pmm.h"
 #include "vmm.h"
+#include "heap.h"
 
 /* ------------------------------------------------------------------------- */
 /* Limine requests                                                           */
@@ -197,6 +198,14 @@ void kmain(void) {
         __asm__ volatile("hlt");
     kprintf("[time] tick after #PF: %lu -> %lu (PIT still firing)\n",
             pf_ticks_a, pit_ticks());
+
+    /* Stage 4 (1/6): kernel heap arena. Reserve a dedicated higher-half VA
+     * window and prove it grows on demand - each page backed by a PMM frame
+     * mapped through the VMM. No kmalloc/kfree yet; this is just the backing
+     * store the allocator (2/6+) will carve out of. The self-test grows the
+     * arena, writes across page boundaries, and confirms via translate + HHDM. */
+    heap_init();
+    heap_selftest();
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a

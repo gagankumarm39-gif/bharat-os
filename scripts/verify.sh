@@ -228,6 +228,41 @@ else
     PASS=0
 fi
 
+# Stage 4 (1/6): the heap arena grew on demand by several pages. A failed grow
+# (PMM/VMM wiring wrong, or VA window collision) would not print this.
+if grep -q "\[heap\] self-test: grew" "$SERIAL_LOG"; then
+    echo "[PASS] heap arena grew on demand (PMM frames mapped via VMM)"
+else
+    echo "[FAIL] heap arena did not grow (no '[heap] self-test: grew' marker)"
+    PASS=0
+fi
+
+# Each new page resolved through translate_page() and the write was confirmed in
+# physical memory via the HHDM view of the backing frame.
+if grep -q "\[heap\] self-test: page .* write verified" "$SERIAL_LOG"; then
+    echo "[PASS] heap pages translate + HHDM-confirmed writes reached RAM"
+else
+    echo "[FAIL] heap page writes not confirmed via translate/HHDM"
+    PASS=0
+fi
+
+# A store straddling a page boundary succeeded - the arena is virtually
+# contiguous across distinct backing frames.
+if grep -q "\[heap\] self-test: cross-page write" "$SERIAL_LOG"; then
+    echo "[PASS] heap cross-page write succeeded (arena VA-contiguous)"
+else
+    echo "[FAIL] heap cross-page write did not succeed"
+    PASS=0
+fi
+
+# Overall heap arena self-test verdict.
+if grep -q "\[heap\] self-test OK" "$SERIAL_LOG"; then
+    echo "[PASS] heap arena self-test passed"
+else
+    echo "[FAIL] heap arena self-test did not complete"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."
