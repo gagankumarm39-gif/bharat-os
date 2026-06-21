@@ -55,7 +55,7 @@ size_t      heap_committed(void); /* mapped bytes: brk - base                  *
 void heap_selftest(void);
 
 /* ------------------------------------------------------------------------- */
-/* Stage 4 (2/6): first-fit free-list allocator                              */
+/* Stage 4 (2/6 + 3/6): first-fit free-list allocator with coalescing        */
 /* ------------------------------------------------------------------------- */
 
 /* Allocate `size` bytes from the kernel heap, 16-byte aligned. First-fit over a
@@ -63,13 +63,17 @@ void heap_selftest(void);
  * can hold another usable block. When no free block satisfies the request the
  * arena is extended via heap_grow() and the new space is retried. Returns NULL
  * only on out-of-memory (heap_grow failed / window exhausted). size == 0 is
- * rounded up to the 16-byte minimum so every call yields a distinct pointer.
- *
- * No kfree() yet (Stage 4 3/6) - allocations are not reclaimed in this milestone. */
+ * rounded up to the 16-byte minimum so every call yields a distinct pointer. */
 void *kmalloc(size_t size);
 
+/* Stage 4 (3/6): return a block obtained from kmalloc() to the free list and
+ * coalesce it with its previous and/or next neighbour when those are free.
+ * free(NULL) is a no-op. Panics on a double free, a misaligned or out-of-arena
+ * pointer, or any header/footer magic mismatch (corruption). */
+void kfree(void *ptr);
+
 /* Number of times kmalloc() has extended the arena via heap_grow(). Lets the
- * self-test confirm that automatic growth actually fired. */
+ * self-tests confirm that automatic growth actually fired. */
 size_t kmalloc_grow_count(void);
 
 /* Boot self-test: allocate many sizes, assert the pointers are unique,
@@ -77,5 +81,16 @@ size_t kmalloc_grow_count(void);
  * heap_grow() was invoked, and verify earlier allocations survive the
  * expansion. Serial marker per step; panics on any failure. */
 void kmalloc_selftest(void);
+
+/* Boot self-test for kfree(): confirm a freed block is reused, that freeing
+ * adjacent blocks coalesces them into one larger block, that a stress run of
+ * alloc/free cycles neither corrupts nor leaks, and that the arena still grows
+ * on demand after frees. Serial marker per step; panics on any failure. */
+void kfree_selftest(void);
+
+/* Negative test, only invoked in a -DHEAP_DOUBLE_FREE_TEST build: free the same
+ * pointer twice to prove kfree()'s double-free detection panics. Never called
+ * in a normal boot. */
+void heap_double_free_demo(void);
 
 #endif /* BHARAT_HEAP_H */

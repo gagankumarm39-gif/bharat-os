@@ -303,6 +303,46 @@ else
     PASS=0
 fi
 
+# Stage 4 (3/6): a freed block was reclaimed by a later allocation.
+if grep -q "\[kfree\] self-test: reuse -" "$SERIAL_LOG"; then
+    echo "[PASS] kfree memory reuse confirmed (freed block reclaimed)"
+else
+    echo "[FAIL] kfree memory reuse not observed"
+    PASS=0
+fi
+
+# Adjacent frees coalesced into a single larger block.
+if grep -q "\[kfree\] self-test: coalesce -" "$SERIAL_LOG"; then
+    echo "[PASS] kfree coalescing confirmed (adjacent blocks merged)"
+else
+    echo "[FAIL] kfree coalescing not observed"
+    PASS=0
+fi
+
+# Alloc/free stress completed with no corruption and no leak.
+if grep -q "\[kfree\] self-test: stress .* no corruption, no leak" "$SERIAL_LOG"; then
+    echo "[PASS] kfree stress cycles clean (no corruption, no leak)"
+else
+    echo "[FAIL] kfree stress test did not pass cleanly"
+    PASS=0
+fi
+
+# The arena still grows on demand after frees/coalescing.
+if grep -q "\[kfree\] self-test: expansion still works" "$SERIAL_LOG"; then
+    echo "[PASS] heap expansion still works after frees"
+else
+    echo "[FAIL] heap expansion broken after frees"
+    PASS=0
+fi
+
+# Overall kfree self-test verdict.
+if grep -q "\[kfree\] self-test OK" "$SERIAL_LOG"; then
+    echo "[PASS] kfree + coalescing self-test passed"
+else
+    echo "[FAIL] kfree self-test did not complete"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."

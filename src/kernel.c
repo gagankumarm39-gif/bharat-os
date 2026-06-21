@@ -210,8 +210,19 @@ void kmain(void) {
     /* Stage 4 (2/6): first-fit free-list allocator over the arena. Prove
      * kmalloc() hands out unique, 16-aligned, writable blocks, that it grows
      * the arena automatically when no free block fits, and that earlier
-     * allocations survive the expansion. No kfree() yet (3/6). */
+     * allocations survive the expansion. */
     kmalloc_selftest();
+
+    /* Stage 4 (3/6): kfree() + coalescing. Prove freed blocks are reused,
+     * adjacent frees merge into one larger block, alloc/free stress neither
+     * corrupts nor leaks, and the arena still grows on demand after frees. */
+    kfree_selftest();
+
+#ifdef HEAP_DOUBLE_FREE_TEST
+    /* Build with -DHEAP_DOUBLE_FREE_TEST to prove kfree()'s double-free guard:
+     * the second free of the same pointer must panic. Not in normal boot. */
+    heap_double_free_demo();
+#endif
 
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a

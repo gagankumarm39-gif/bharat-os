@@ -185,38 +185,69 @@ void heap_selftest(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Stage 4 (2/6): first-fit free-list allocator                              */
+/* Stage 4 (2/6 + 3/6): first-fit free-list allocator with coalescing        */
 /*                                                                           */
-/* Blocks tile the committed arena contiguously. Each carries a header; the    */
-/* payload follows immediately and is what kmalloc() returns. Free blocks are   */
-/* threaded on a doubly-linked list via their next/prev fields; a used block's  */
-/* links are cleared. `size` is the payload capacity in bytes (16-aligned), so  */
-/* the next block always sits at payload_end = (block + HDR_SIZE + size).       */
+/* Blocks tile the committed arena contiguously with boundary tags: a header   */
+/* at the front and a footer mirror at the back. `total` is the whole block     */
+/* size (header + payload + footer), so the next block sits at (block + total)  */
+/* and the previous block is reached via the footer just before a header. Free  */
+/* blocks are threaded on a doubly-linked list. kmalloc() is first-fit with     */
+/* splitting; kfree() reinserts the block and coalesces with the previous and   */
+/* next neighbours when they are free. A magic canary in every header and       */
+/* footer catches corruption, double frees, and invalid pointers.              */
 /* ------------------------------------------------------------------------- */
 
 #define HEAP_ALIGN   16u
-#define BLOCK_MAGIC  0x426C6B21u   /* "Blk!" - header corruption canary        */
+#define BLOCK_MAGIC  0x426C6B21u   /* "Blk!" - corruption canary               */
 
 typedef struct block {
-    size_t         size;    /* payload capacity in bytes (16-aligned)          */
+    size_t         total;   /* whole block size: header + payload + footer     */
     struct block  *next;    /* free-list links (meaningful only while free)    */
     struct block  *prev;
     uint32_t       free;    /* 1 = free, 0 = in use                            */
     uint32_t       magic;   /* BLOCK_MAGIC; mismatch => corruption             */
 } block_t;
 
-/* Header must be a multiple of the alignment so that, with 16-aligned block
- * starts, every returned payload is 16-aligned too. */
-_Static_assert(sizeof(block_t) % HEAP_ALIGN == 0, "block header must be 16-aligned");
-#define HDR_SIZE  (sizeof(block_t))
+/* Footer mirror at the tail of every block: lets kfree() step back to the
+ * previous block in O(1) for backward coalescing, and double-checks integrity. */
+typedef struct footer {
+    size_t    total;        /* mirrors block.total                            */
+    uint32_t  magic;        /* BLOCK_MAGIC                                     */
+    uint32_t  _pad;         /* keep the footer a 16-aligned size              */
+} footer_t;
 
-static block_t *free_head;       /* head of the doubly-linked free list        */
-static size_t   kmalloc_grows;   /* # of heap_grow() calls kmalloc made        */
-static size_t   used_bytes;      /* payload bytes currently handed out         */
-static size_t   used_blocks;     /* live allocations                           */
+/* Header and footer must be alignment multiples so that, with 16-aligned block
+ * starts, every payload AND every following block is 16-aligned too. */
+_Static_assert(sizeof(block_t)  % HEAP_ALIGN == 0, "block header must be 16-aligned");
+_Static_assert(sizeof(footer_t) % HEAP_ALIGN == 0, "block footer must be 16-aligned");
+
+#define HDR_SIZE   (sizeof(block_t))
+#define FTR_SIZE   (sizeof(footer_t))
+#define OVERHEAD   (HDR_SIZE + FTR_SIZE)              /* per-block metadata      */
+#define MIN_BLOCK  (OVERHEAD + HEAP_ALIGN)            /* smallest standalone blk */
+
+static block_t   *free_head;       /* head of the doubly-linked free list      */
+static virt_addr_t arena_lo;       /* address of the first block (tiling start) */
+static size_t     kmalloc_grows;   /* # of heap_grow() calls kmalloc made      */
+static size_t     used_bytes;      /* payload bytes currently handed out       */
+static size_t     used_blocks;     /* live allocations                         */
 
 static inline size_t align_up_sz(size_t x, size_t a) {
     return (x + a - 1) & ~(a - 1);
+}
+
+static inline void    *payload_of(block_t *b) { return (uint8_t *)b + HDR_SIZE; }
+static inline block_t *block_of(void *p)      { return (block_t *)((uint8_t *)p - HDR_SIZE); }
+static inline footer_t *footer_of(block_t *b) {
+    return (footer_t *)((uint8_t *)b + b->total - FTR_SIZE);
+}
+
+/* Stamp (or refresh) a block's footer after its total changes. */
+static void set_footer(block_t *b) {
+    footer_t *f = footer_of(b);
+    f->total = b->total;
+    f->magic = BLOCK_MAGIC;
+    f->_pad  = 0;
 }
 
 static void fl_insert(block_t *b) {
@@ -236,12 +267,35 @@ static void fl_remove(block_t *b) {
     b->free = 0;
 }
 
-/* Extend the arena by enough pages to hold a block with `need` payload bytes,
- * wrap the new region in a single free block, and return it (already on the
- * free list). Returns NULL if heap_grow() fails. */
-static block_t *heap_extend(size_t need) {
-    size_t want  = HDR_SIZE + need;
-    size_t pages = (want + PAGE_SIZE - 1) / PAGE_SIZE;
+/* Physical neighbour above b, or NULL if b is the last block in the arena. */
+static block_t *next_block(block_t *b) {
+    virt_addr_t end = (virt_addr_t)(uintptr_t)((uint8_t *)b + b->total);
+    if (end >= heap_brk())
+        return NULL;
+    block_t *nx = (block_t *)(uintptr_t)end;
+    if (nx->magic != BLOCK_MAGIC)
+        panic("heap: next-block magic bad at %p (0x%08x)", (void *)nx, nx->magic);
+    return nx;
+}
+
+/* Physical neighbour below b, or NULL if b is the first block in the arena. */
+static block_t *prev_block(block_t *b) {
+    if ((uintptr_t)b <= (uintptr_t)arena_lo)
+        return NULL;
+    footer_t *pf = (footer_t *)((uint8_t *)b - FTR_SIZE);
+    if (pf->magic != BLOCK_MAGIC)
+        panic("heap: prev-footer magic bad at %p (0x%08x)", (void *)pf, pf->magic);
+    block_t *pv = (block_t *)((uint8_t *)b - pf->total);
+    if (pv->magic != BLOCK_MAGIC)
+        panic("heap: prev-block magic bad at %p (0x%08x)", (void *)pv, pv->magic);
+    return pv;
+}
+
+/* Extend the arena by enough pages to hold a block of `total_need` bytes, wrap
+ * the new region in a single free block, and return it (already on the free
+ * list). Returns NULL if heap_grow() fails. */
+static block_t *heap_extend(size_t total_need) {
+    size_t pages = (total_need + PAGE_SIZE - 1) / PAGE_SIZE;
 
     virt_addr_t old_brk = heap_brk();
     if (!heap_grow(pages))
@@ -249,10 +303,13 @@ static block_t *heap_extend(size_t need) {
     kmalloc_grows++;
     virt_addr_t new_brk = heap_brk();
 
-    block_t *b = (block_t *)old_brk;
-    b->size  = (size_t)(new_brk - old_brk) - HDR_SIZE;
+    block_t *b = (block_t *)(uintptr_t)old_brk;
+    b->total = (size_t)(new_brk - old_brk);
     b->magic = BLOCK_MAGIC;
+    set_footer(b);
     fl_insert(b);                 /* sets b->free = 1                          */
+    if (arena_lo == 0)
+        arena_lo = old_brk;
     return b;
 }
 
@@ -260,14 +317,14 @@ void *kmalloc(size_t size) {
     if (size == 0)
         size = HEAP_ALIGN;
     size_t need = align_up_sz(size, HEAP_ALIGN);
+    size_t want = OVERHEAD + need;             /* total block size required     */
 
-    /* First-fit: earliest free block large enough. */
+    /* First-fit: earliest free block whose total can hold the request. */
     block_t *b = NULL;
     for (block_t *c = free_head; c != NULL; c = c->next) {
         if (c->magic != BLOCK_MAGIC)
-            panic("kmalloc: free-list corruption at %p (magic 0x%08x)",
-                  (void *)c, c->magic);
-        if (c->size >= need) {
+            panic("kmalloc: free-list corruption at %p (0x%08x)", (void *)c, c->magic);
+        if (c->total >= want) {
             b = c;
             break;
         }
@@ -275,26 +332,76 @@ void *kmalloc(size_t size) {
 
     /* Nothing fits - grow the arena and use the fresh block. */
     if (b == NULL) {
-        b = heap_extend(need);
+        b = heap_extend(want);
         if (b == NULL)
             return NULL;          /* out of memory                            */
     }
 
-    /* Split when the leftover can host another usable block (header + 16 B). */
-    if (b->size >= need + HDR_SIZE + HEAP_ALIGN) {
-        block_t *rem = (block_t *)((uint8_t *)b + HDR_SIZE + need);
-        rem->size  = b->size - need - HDR_SIZE;
+    /* Split when the leftover can stand on its own as a usable block. */
+    if (b->total >= want + MIN_BLOCK) {
+        size_t rem_total = b->total - want;
+        fl_remove(b);
+        b->total = want;
+        set_footer(b);
+
+        block_t *rem = (block_t *)((uint8_t *)b + want);
+        rem->total = rem_total;
         rem->magic = BLOCK_MAGIC;
-        b->size = need;
-        fl_remove(b);             /* claim b                                   */
+        set_footer(rem);
         fl_insert(rem);           /* leftover stays free                       */
     } else {
         fl_remove(b);             /* claim the whole block                     */
     }
 
-    used_bytes += b->size;
+    used_bytes += b->total - OVERHEAD;
     used_blocks++;
-    return (void *)((uint8_t *)b + HDR_SIZE);
+    return payload_of(b);
+}
+
+void kfree(void *ptr) {
+    if (ptr == NULL)
+        return;                   /* free(NULL) is a no-op                     */
+
+    /* Invalid-pointer detection: must be 16-aligned and inside the arena. */
+    uintptr_t up = (uintptr_t)ptr;
+    if (up & (HEAP_ALIGN - 1))
+        panic("kfree: misaligned pointer %p", ptr);
+    if (up < (uintptr_t)arena_lo + HDR_SIZE || up >= (uintptr_t)heap_brk())
+        panic("kfree: pointer %p outside the heap arena", ptr);
+
+    block_t *b = block_of(ptr);
+    if (b->magic != BLOCK_MAGIC)
+        panic("kfree: bad header magic at %p (0x%08x) - invalid pointer",
+              (void *)b, b->magic);
+    footer_t *f = footer_of(b);
+    if ((uintptr_t)f + FTR_SIZE > (uintptr_t)heap_brk() ||
+        f->magic != BLOCK_MAGIC || f->total != b->total)
+        panic("kfree: corrupt block at %p (footer mismatch)", (void *)b);
+
+    /* Double-free detection. */
+    if (b->free)
+        panic("kfree: double free of %p", ptr);
+
+    used_bytes -= b->total - OVERHEAD;
+    used_blocks--;
+
+    /* Coalesce forward: absorb the next block if it is free. */
+    block_t *nx = next_block(b);
+    if (nx != NULL && nx->free) {
+        fl_remove(nx);
+        b->total += nx->total;
+    }
+    /* Coalesce backward: merge into the previous block if it is free. */
+    block_t *pv = prev_block(b);
+    if (pv != NULL && pv->free) {
+        fl_remove(pv);
+        pv->total += b->total;
+        b = pv;
+    }
+
+    set_footer(b);
+    b->magic = BLOCK_MAGIC;
+    fl_insert(b);                 /* single insert of the (merged) free block  */
 }
 
 size_t kmalloc_grow_count(void) { return kmalloc_grows; }
@@ -386,4 +493,140 @@ void kmalloc_selftest(void) {
             used_blocks, used_bytes);
 
     kprintf("[kmalloc] self-test OK\n");
+}
+
+/* Largest payload any single free block can currently satisfy. */
+static size_t largest_free_payload(void) {
+    size_t best = 0;
+    for (block_t *c = free_head; c != NULL; c = c->next) {
+        if (c->magic != BLOCK_MAGIC)
+            panic("heap: free-list corruption at %p (0x%08x)", (void *)c, c->magic);
+        size_t cap = c->total - OVERHEAD;
+        if (cap > best)
+            best = cap;
+    }
+    return best;
+}
+
+void kfree_selftest(void) {
+    kprintf("[kfree] self-test: begin\n");
+
+    /* --- Reuse: free a middle block; a smaller alloc must reclaim its space.
+     *     A and C stay allocated so the freed B cannot coalesce away. */
+    void *A = kmalloc(256);
+    void *B = kmalloc(256);
+    void *C = kmalloc(256);
+    if (A == NULL || B == NULL || C == NULL)
+        panic("[kfree] self-test: reuse setup alloc failed");
+    fill_bytes(A, 256, 0xA1);
+    fill_bytes(B, 256, 0xB2);
+    fill_bytes(C, 256, 0xC3);
+
+    kfree(B);
+    void *D = kmalloc(128);               /* smaller; first-fit must reuse B    */
+    if (D != B)
+        panic("[kfree] self-test: reuse failed (D %p != freed B %p)", D, B);
+    if (!check_bytes(A, 256, 0xA1) || !check_bytes(C, 256, 0xC3))
+        panic("[kfree] self-test: neighbours corrupted by free/reuse");
+    kprintf("[kfree] self-test: reuse - %p reclaimed freed block %p\n", D, B);
+
+    /* --- Coalescing: carve four adjacent blocks from a freshly-freed region.
+     *     Freeing one big chunk and re-allocating gives a contiguous run, since
+     *     each split re-inserts its remainder at the free-list head. W is a
+     *     used right-hand wall so the merged size is exactly the three blocks. */
+    void *chunk = kmalloc(4 * 256 + 1024);
+    if (chunk == NULL)
+        panic("[kfree] self-test: coalesce chunk alloc failed");
+    kfree(chunk);                         /* large free block now at the head   */
+
+    void *xp = kmalloc(256);
+    void *yp = kmalloc(256);
+    void *zp = kmalloc(256);
+    void *wp = kmalloc(256);              /* right wall - stays allocated        */
+    if (xp == NULL || yp == NULL || zp == NULL || wp == NULL)
+        panic("[kfree] self-test: coalesce block alloc failed");
+
+    block_t *bx = block_of(xp), *by = block_of(yp), *bz = block_of(zp);
+    if ((uint8_t *)by != (uint8_t *)bx + bx->total ||
+        (uint8_t *)bz != (uint8_t *)by + by->total)
+        panic("[kfree] self-test: coalesce blocks are not adjacent");
+    size_t merged_expect = bx->total + by->total + bz->total;
+
+    kfree(xp);                            /* free left ...                      */
+    kfree(zp);                            /* ... and right (blocked by W) ...   */
+    kfree(yp);                            /* ... then middle: merge both sides  */
+    if (!bx->free)
+        panic("[kfree] self-test: coalesced block is not marked free");
+    if (bx->total != merged_expect)
+        panic("[kfree] self-test: coalesce total %zu != expected %zu",
+              bx->total, merged_expect);
+    kprintf("[kfree] self-test: coalesce - 3 adjacent blocks merged into one "
+            "(%zu bytes)\n", bx->total);
+
+    /* --- Stress: many alloc/free cycles. Each live payload is tagged and
+     *     re-verified before free; the live-block count must return to its
+     *     baseline so no allocation leaks. */
+    enum { SLOTS = 32, ITERS = 4000 };
+    static void   *slot[SLOTS];
+    static size_t  slen[SLOTS];
+    static uint8_t stag[SLOTS];
+
+    size_t   live_before = used_blocks;
+    uint32_t rng = 0x9E3779B9u;
+    for (int it = 0; it < ITERS; it++) {
+        rng = rng * 1664525u + 1013904223u;
+        int s = (int)((rng >> 8) % SLOTS);
+        if (slot[s] == NULL) {
+            size_t sz = 16 + (size_t)((rng >> 3) % 700);
+            slot[s] = kmalloc(sz);
+            if (slot[s] == NULL)
+                panic("[kfree] self-test: stress kmalloc(%zu) OOM", sz);
+            slen[s] = sz;
+            stag[s] = (uint8_t)(rng >> 1);
+            fill_bytes(slot[s], sz, stag[s]);
+        } else {
+            if (!check_bytes(slot[s], slen[s], stag[s]))
+                panic("[kfree] self-test: stress corruption in slot %d", s);
+            kfree(slot[s]);
+            slot[s] = NULL;
+        }
+    }
+    for (int s = 0; s < SLOTS; s++) {
+        if (slot[s] != NULL) {
+            if (!check_bytes(slot[s], slen[s], stag[s]))
+                panic("[kfree] self-test: stress corruption draining slot %d", s);
+            kfree(slot[s]);
+            slot[s] = NULL;
+        }
+    }
+    if (used_blocks != live_before)
+        panic("[kfree] self-test: stress leaked %zu blocks",
+              used_blocks - live_before);
+    kprintf("[kfree] self-test: stress %d cycles, no corruption, no leak\n", ITERS);
+
+    /* --- Expansion still works after frees/coalescing: ask for more than any
+     *     free block holds, so the arena must grow to satisfy it. */
+    size_t want_big = largest_free_payload() + PAGE_SIZE;
+    size_t grows_before = kmalloc_grow_count();
+    void *big = kmalloc(want_big);
+    if (big == NULL)
+        panic("[kfree] self-test: post-free expansion alloc failed");
+    if (kmalloc_grow_count() <= grows_before)
+        panic("[kfree] self-test: expansion did not grow the arena");
+    fill_bytes(big, want_big, 0x5A);
+    kfree(big);
+    kprintf("[kfree] self-test: expansion still works (heap_grow invoked)\n");
+
+    kprintf("[kfree] self-test OK\n");
+}
+
+/* Negative test (built with -DHEAP_DOUBLE_FREE_TEST, kept out of normal boot):
+ * free the same pointer twice. kfree() must panic on the second call; the
+ * trailing panic only fires if detection silently failed. */
+void heap_double_free_demo(void) {
+    void *p = kmalloc(64);
+    kprintf("[kfree] negative test: freeing %p twice (expect panic)\n", p);
+    kfree(p);
+    kfree(p);
+    panic("[kfree] negative test: double free was NOT detected");
 }
