@@ -183,3 +183,207 @@ void heap_selftest(void) {
 
     kprintf("[heap] self-test OK\n");
 }
+
+/* ------------------------------------------------------------------------- */
+/* Stage 4 (2/6): first-fit free-list allocator                              */
+/*                                                                           */
+/* Blocks tile the committed arena contiguously. Each carries a header; the    */
+/* payload follows immediately and is what kmalloc() returns. Free blocks are   */
+/* threaded on a doubly-linked list via their next/prev fields; a used block's  */
+/* links are cleared. `size` is the payload capacity in bytes (16-aligned), so  */
+/* the next block always sits at payload_end = (block + HDR_SIZE + size).       */
+/* ------------------------------------------------------------------------- */
+
+#define HEAP_ALIGN   16u
+#define BLOCK_MAGIC  0x426C6B21u   /* "Blk!" - header corruption canary        */
+
+typedef struct block {
+    size_t         size;    /* payload capacity in bytes (16-aligned)          */
+    struct block  *next;    /* free-list links (meaningful only while free)    */
+    struct block  *prev;
+    uint32_t       free;    /* 1 = free, 0 = in use                            */
+    uint32_t       magic;   /* BLOCK_MAGIC; mismatch => corruption             */
+} block_t;
+
+/* Header must be a multiple of the alignment so that, with 16-aligned block
+ * starts, every returned payload is 16-aligned too. */
+_Static_assert(sizeof(block_t) % HEAP_ALIGN == 0, "block header must be 16-aligned");
+#define HDR_SIZE  (sizeof(block_t))
+
+static block_t *free_head;       /* head of the doubly-linked free list        */
+static size_t   kmalloc_grows;   /* # of heap_grow() calls kmalloc made        */
+static size_t   used_bytes;      /* payload bytes currently handed out         */
+static size_t   used_blocks;     /* live allocations                           */
+
+static inline size_t align_up_sz(size_t x, size_t a) {
+    return (x + a - 1) & ~(a - 1);
+}
+
+static void fl_insert(block_t *b) {
+    b->prev = NULL;
+    b->next = free_head;
+    if (free_head != NULL)
+        free_head->prev = b;
+    free_head = b;
+    b->free = 1;
+}
+
+static void fl_remove(block_t *b) {
+    if (b->prev != NULL) b->prev->next = b->next;
+    else                 free_head     = b->next;
+    if (b->next != NULL) b->next->prev = b->prev;
+    b->next = b->prev = NULL;
+    b->free = 0;
+}
+
+/* Extend the arena by enough pages to hold a block with `need` payload bytes,
+ * wrap the new region in a single free block, and return it (already on the
+ * free list). Returns NULL if heap_grow() fails. */
+static block_t *heap_extend(size_t need) {
+    size_t want  = HDR_SIZE + need;
+    size_t pages = (want + PAGE_SIZE - 1) / PAGE_SIZE;
+
+    virt_addr_t old_brk = heap_brk();
+    if (!heap_grow(pages))
+        return NULL;
+    kmalloc_grows++;
+    virt_addr_t new_brk = heap_brk();
+
+    block_t *b = (block_t *)old_brk;
+    b->size  = (size_t)(new_brk - old_brk) - HDR_SIZE;
+    b->magic = BLOCK_MAGIC;
+    fl_insert(b);                 /* sets b->free = 1                          */
+    return b;
+}
+
+void *kmalloc(size_t size) {
+    if (size == 0)
+        size = HEAP_ALIGN;
+    size_t need = align_up_sz(size, HEAP_ALIGN);
+
+    /* First-fit: earliest free block large enough. */
+    block_t *b = NULL;
+    for (block_t *c = free_head; c != NULL; c = c->next) {
+        if (c->magic != BLOCK_MAGIC)
+            panic("kmalloc: free-list corruption at %p (magic 0x%08x)",
+                  (void *)c, c->magic);
+        if (c->size >= need) {
+            b = c;
+            break;
+        }
+    }
+
+    /* Nothing fits - grow the arena and use the fresh block. */
+    if (b == NULL) {
+        b = heap_extend(need);
+        if (b == NULL)
+            return NULL;          /* out of memory                            */
+    }
+
+    /* Split when the leftover can host another usable block (header + 16 B). */
+    if (b->size >= need + HDR_SIZE + HEAP_ALIGN) {
+        block_t *rem = (block_t *)((uint8_t *)b + HDR_SIZE + need);
+        rem->size  = b->size - need - HDR_SIZE;
+        rem->magic = BLOCK_MAGIC;
+        b->size = need;
+        fl_remove(b);             /* claim b                                   */
+        fl_insert(rem);           /* leftover stays free                       */
+    } else {
+        fl_remove(b);             /* claim the whole block                     */
+    }
+
+    used_bytes += b->size;
+    used_blocks++;
+    return (void *)((uint8_t *)b + HDR_SIZE);
+}
+
+size_t kmalloc_grow_count(void) { return kmalloc_grows; }
+
+/* ------------------------------------------------------------------------- */
+/* Boot self-test                                                            */
+/* ------------------------------------------------------------------------- */
+
+static void fill_bytes(void *p, size_t n, uint8_t v) {
+    volatile uint8_t *b = (volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++)
+        b[i] = v;
+}
+
+static bool check_bytes(const void *p, size_t n, uint8_t v) {
+    const volatile uint8_t *b = (const volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i++)
+        if (b[i] != v)
+            return false;
+    return true;
+}
+
+static bool ranges_overlap(void *a, size_t sa, void *b, size_t sb) {
+    uintptr_t x = (uintptr_t)a, y = (uintptr_t)b;
+    return x < y + sb && y < x + sa;
+}
+
+void kmalloc_selftest(void) {
+    enum { NA = 6, NB = 64 };
+    static const size_t a_sizes[NA] = { 16, 24, 64, 100, 256, 1000 };
+
+    /* Static (.bss), not on the stack: 70 pointers + sizes would be heavy for
+     * the kernel stack and this test runs once at boot. */
+    static void  *ptr[NA + NB];
+    static size_t len[NA + NB];
+
+    kprintf("[kmalloc] self-test: begin\n");
+
+    /* 1+2. Allocate several sizes; each pointer must be 16-aligned, writable,
+     *      and non-overlapping with the others. */
+    for (int i = 0; i < NA; i++) {
+        ptr[i] = kmalloc(a_sizes[i]);
+        len[i] = a_sizes[i];
+        if (ptr[i] == NULL)
+            panic("[kmalloc] self-test: kmalloc(%zu) returned NULL", a_sizes[i]);
+        if ((uintptr_t)ptr[i] & (HEAP_ALIGN - 1))
+            panic("[kmalloc] self-test: %p not 16-aligned", ptr[i]);
+        fill_bytes(ptr[i], len[i], (uint8_t)(0xA0 + i));   /* prove writable    */
+    }
+    kprintf("[kmalloc] self-test: %d varied allocations, 16-aligned + writable\n",
+            NA);
+
+    /* 3+4. Allocate many more to force the arena to expand. Record the grow
+     *      count before and after; it must rise. */
+    size_t grows_before = kmalloc_grow_count();
+    for (int i = 0; i < NB; i++) {
+        int k = NA + i;
+        ptr[k] = kmalloc(512);
+        len[k] = 512;
+        if (ptr[k] == NULL)
+            panic("[kmalloc] self-test: expansion alloc #%d returned NULL", i);
+        if ((uintptr_t)ptr[k] & (HEAP_ALIGN - 1))
+            panic("[kmalloc] self-test: expansion ptr %p not 16-aligned", ptr[k]);
+        fill_bytes(ptr[k], len[k], (uint8_t)(0x50 + (i & 0x0F)));
+    }
+    size_t grows_after = kmalloc_grow_count();
+    if (grows_after <= grows_before)
+        panic("[kmalloc] self-test: heap did not expand (grows %zu -> %zu)",
+              grows_before, grows_after);
+    kprintf("[kmalloc] self-test: forced expansion, heap_grow invoked %zu time(s)\n",
+            grows_after - grows_before);
+
+    /* Uniqueness / non-overlap across every allocation handed out. */
+    for (int i = 0; i < NA + NB; i++)
+        for (int j = i + 1; j < NA + NB; j++)
+            if (ranges_overlap(ptr[i], len[i], ptr[j], len[j]))
+                panic("[kmalloc] self-test: blocks %d (%p) and %d (%p) overlap",
+                      i, ptr[i], j, ptr[j]);
+    kprintf("[kmalloc] self-test: all %d allocations unique + non-overlapping\n",
+            NA + NB);
+
+    /* 5. Earlier allocations must be untouched after the expansion. */
+    for (int i = 0; i < NA; i++)
+        if (!check_bytes(ptr[i], len[i], (uint8_t)(0xA0 + i)))
+            panic("[kmalloc] self-test: allocation %d corrupted after expansion",
+                  i);
+    kprintf("[kmalloc] self-test: earlier allocations intact after expansion\n");
+    kprintf("[kmalloc] self-test: %zu blocks live, %zu payload bytes\n",
+            used_blocks, used_bytes);
+
+    kprintf("[kmalloc] self-test OK\n");
+}

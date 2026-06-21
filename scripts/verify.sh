@@ -263,6 +263,46 @@ else
     PASS=0
 fi
 
+# Stage 4 (2/6): kmalloc handed out 16-aligned, writable blocks.
+if grep -q "\[kmalloc\] self-test: .* 16-aligned + writable" "$SERIAL_LOG"; then
+    echo "[PASS] kmalloc allocations 16-aligned and writable"
+else
+    echo "[FAIL] kmalloc alignment/writability check missing"
+    PASS=0
+fi
+
+# Allocations were unique and non-overlapping (no metadata/range corruption).
+if grep -q "\[kmalloc\] self-test: all .* unique + non-overlapping" "$SERIAL_LOG"; then
+    echo "[PASS] kmalloc allocations unique + non-overlapping"
+else
+    echo "[FAIL] kmalloc uniqueness/non-overlap check missing"
+    PASS=0
+fi
+
+# Automatic arena growth fired when no free block satisfied a request.
+if grep -q "\[kmalloc\] self-test: forced expansion, heap_grow invoked" "$SERIAL_LOG"; then
+    echo "[PASS] kmalloc grew the heap automatically (heap_grow invoked)"
+else
+    echo "[FAIL] kmalloc did not trigger automatic heap growth"
+    PASS=0
+fi
+
+# Earlier allocations survived the expansion intact.
+if grep -q "\[kmalloc\] self-test: earlier allocations intact after expansion" "$SERIAL_LOG"; then
+    echo "[PASS] kmalloc allocations valid after heap expansion"
+else
+    echo "[FAIL] kmalloc allocations corrupted across expansion"
+    PASS=0
+fi
+
+# Overall kmalloc self-test verdict.
+if grep -q "\[kmalloc\] self-test OK" "$SERIAL_LOG"; then
+    echo "[PASS] kmalloc first-fit allocator self-test passed"
+else
+    echo "[FAIL] kmalloc self-test did not complete"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."

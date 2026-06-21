@@ -207,6 +207,12 @@ void kmain(void) {
     heap_init();
     heap_selftest();
 
+    /* Stage 4 (2/6): first-fit free-list allocator over the arena. Prove
+     * kmalloc() hands out unique, 16-aligned, writable blocks, that it grows
+     * the arena automatically when no free block fits, and that earlier
+     * allocations survive the expansion. No kfree() yet (3/6). */
+    kmalloc_selftest();
+
 #ifdef EXCEPTION_TEST
     /* Build with -DEXCEPTION_TEST to prove the exception path: force a
      * divide-by-zero (#DE, vector 0). The CPU faults into isr0 -> isr_common

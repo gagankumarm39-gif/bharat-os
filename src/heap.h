@@ -54,4 +54,28 @@ size_t      heap_committed(void); /* mapped bytes: brk - base                  *
  * boundary succeeds. Serial marker per step; panics on any failure. */
 void heap_selftest(void);
 
+/* ------------------------------------------------------------------------- */
+/* Stage 4 (2/6): first-fit free-list allocator                              */
+/* ------------------------------------------------------------------------- */
+
+/* Allocate `size` bytes from the kernel heap, 16-byte aligned. First-fit over a
+ * doubly-linked free list; an oversized free block is split when the remainder
+ * can hold another usable block. When no free block satisfies the request the
+ * arena is extended via heap_grow() and the new space is retried. Returns NULL
+ * only on out-of-memory (heap_grow failed / window exhausted). size == 0 is
+ * rounded up to the 16-byte minimum so every call yields a distinct pointer.
+ *
+ * No kfree() yet (Stage 4 3/6) - allocations are not reclaimed in this milestone. */
+void *kmalloc(size_t size);
+
+/* Number of times kmalloc() has extended the arena via heap_grow(). Lets the
+ * self-test confirm that automatic growth actually fired. */
+size_t kmalloc_grow_count(void);
+
+/* Boot self-test: allocate many sizes, assert the pointers are unique,
+ * 16-aligned and writable, allocate enough to force heap expansion, confirm
+ * heap_grow() was invoked, and verify earlier allocations survive the
+ * expansion. Serial marker per step; panics on any failure. */
+void kmalloc_selftest(void);
+
 #endif /* BHARAT_HEAP_H */
