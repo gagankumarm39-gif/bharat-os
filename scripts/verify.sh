@@ -343,6 +343,57 @@ else
     PASS=0
 fi
 
+# Stage 4 (4/6): the full-arena integrity walk (heap_check) passed - every
+# block's header/footer magic + mirrored size, contiguous tiling, the
+# no-adjacent-free invariant, and free-list/used-counter agreement all held.
+if grep -q "\[heapdiag\] integrity walk OK" "$SERIAL_LOG"; then
+    echo "[PASS] heap integrity walk passed (corruption detection clean)"
+else
+    echo "[FAIL] heap integrity walk did not pass"
+    PASS=0
+fi
+
+# heap_stats() reported a coherent snapshot (live counts, free bytes, frag %).
+if grep -q "\[heapdiag\] stats: .* frag .*%" "$SERIAL_LOG"; then
+    echo "[PASS] heap_stats reported allocator statistics + fragmentation"
+else
+    echo "[FAIL] heap_stats did not report statistics"
+    PASS=0
+fi
+
+# largest_free_block() matched stats and a request of that size reused an
+# existing block without growing the arena.
+if grep -q "\[heapdiag\] largest free block .* reused without growth" "$SERIAL_LOG"; then
+    echo "[PASS] largest_free_block satisfied without arena growth"
+else
+    echo "[FAIL] largest_free_block check missing"
+    PASS=0
+fi
+
+# The live/lifetime counters tracked an alloc/free pair exactly.
+if grep -q "\[heapdiag\] counters: alloc/free pair tracked correctly" "$SERIAL_LOG"; then
+    echo "[PASS] allocator statistics counters tracked alloc/free"
+else
+    echo "[FAIL] allocator statistics counters did not track alloc/free"
+    PASS=0
+fi
+
+# heap_dump() emitted the live arena layout + summary.
+if grep -q "\[heap dump\] stats:" "$SERIAL_LOG"; then
+    echo "[PASS] heap_dump produced an arena dump"
+else
+    echo "[FAIL] heap_dump did not produce an arena dump"
+    PASS=0
+fi
+
+# Overall diagnostics self-test verdict.
+if grep -q "\[heapdiag\] self-test OK" "$SERIAL_LOG"; then
+    echo "[PASS] heap diagnostics + introspection self-test passed"
+else
+    echo "[FAIL] heap diagnostics self-test did not complete"
+    PASS=0
+fi
+
 echo
 if [ "$PASS" -eq 1 ]; then
     echo "[verify] STAGE 0 VERIFIED: bootable Hello World confirmed."

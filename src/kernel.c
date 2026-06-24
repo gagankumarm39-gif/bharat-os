@@ -218,6 +218,20 @@ void kmain(void) {
      * corrupts nor leaks, and the arena still grows on demand after frees. */
     kfree_selftest();
 
+    /* Stage 4 (4/6): allocator diagnostics + introspection. Run a full
+     * integrity walk over the arena, prove heap_stats()/largest_free_block()
+     * are coherent and that the live/lifetime counters track an alloc/free
+     * pair, then dump the live heap to the log. Read-only over the same
+     * boundary-tagged tiling kmalloc/kfree maintain. */
+    heap_diag_selftest();
+
+#ifdef HEAP_CORRUPT_TEST
+    /* Build with -DHEAP_CORRUPT_TEST to prove corruption detection: smash a
+     * live block's magic and confirm heap_check() catches it. Panics either
+     * way (the heap is knowingly corrupt). Not in normal boot. */
+    heap_corrupt_demo();
+#endif
+
 #ifdef HEAP_DOUBLE_FREE_TEST
     /* Build with -DHEAP_DOUBLE_FREE_TEST to prove kfree()'s double-free guard:
      * the second free of the same pointer must panic. Not in normal boot. */

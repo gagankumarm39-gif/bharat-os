@@ -93,4 +93,68 @@ void kfree_selftest(void);
  * in a normal boot. */
 void heap_double_free_demo(void);
 
+/* ------------------------------------------------------------------------- */
+/* Stage 4 (4/6): allocator diagnostics + introspection                       */
+/* ------------------------------------------------------------------------- */
+
+/* A consistent snapshot of allocator state, filled by heap_stats(). All byte
+ * counts are payload (user-visible) bytes except where noted; the per-block
+ * header+footer is reported separately as overhead. */
+typedef struct heap_stats {
+    /* Arena (backing store). */
+    size_t arena_committed;   /* mapped bytes: heap_brk() - heap_base()        */
+    size_t arena_limit;       /* HEAP_MAX_BYTES (reserved VA window)           */
+    size_t grow_calls;        /* times kmalloc() extended the arena            */
+
+    /* Live + lifetime accounting. */
+    size_t live_blocks;       /* allocations currently outstanding             */
+    size_t live_payload;      /* payload bytes currently handed out            */
+    size_t total_allocs;      /* lifetime successful kmalloc() calls           */
+    size_t total_frees;       /* lifetime kfree() of a real block              */
+
+    /* Free list + fragmentation (computed by walking the free list). */
+    size_t   free_blocks;     /* blocks currently on the free list             */
+    size_t   free_bytes;      /* total free payload capacity                   */
+    size_t   largest_free;    /* largest single free payload (== largest_free_block) */
+    size_t   overhead_bytes;  /* per-block metadata across all tiled blocks     */
+    unsigned frag_pct;        /* 100*(1 - largest_free/free_bytes), 0 when free_bytes==0 */
+} heap_stats_t;
+
+/* Fill *out with a coherent snapshot of allocator state. Walks the free list
+ * (O(free blocks)) for the fragmentation figures; the rest are O(1) counters.
+ * Panics on free-list magic corruption. NULL out is a no-op. */
+void heap_stats(heap_stats_t *out);
+
+/* Largest payload a single current free block can satisfy without growing the
+ * arena (0 if the free list is empty). A kmalloc() of this size reuses an
+ * existing block; one byte more forces heap_grow(). */
+size_t largest_free_block(void);
+
+/* Full integrity walk of the committed arena: every block's header/footer
+ * magic and mirrored size, contiguous tiling that exactly spans the arena, the
+ * no-adjacent-free-blocks (coalescing) invariant, and agreement between the
+ * free-list length / used-block counter and what the walk finds. Returns true
+ * when fully consistent; on the first inconsistency it logs the detail and
+ * returns false (it does NOT panic - it is the introspection probe, distinct
+ * from the allocator's own fatal magic checks). */
+bool heap_check(void);
+
+/* Dump the arena to the serial console: a header, one line per block (address,
+ * FREE/USED, total + payload, capped so a busy heap can't flood the log), then
+ * a stats + lifetime summary. Read-only; safe to call any time. */
+void heap_dump(void);
+
+/* Boot self-test: confirm heap_check() passes after the earlier heap tests,
+ * that heap_stats() is internally consistent, that largest_free_block() is
+ * reusable without growth, and that a kmalloc()/kfree() pair moves the live and
+ * lifetime counters as expected. Emits a heap_dump() for the log. Serial marker
+ * per step; panics on any failure. */
+void heap_diag_selftest(void);
+
+/* Negative test, only invoked in a -DHEAP_CORRUPT_TEST build: smash a live
+ * block's magic and confirm heap_check() detects it (returns false). Panics
+ * either way - the heap is knowingly corrupt afterwards. Never called in a
+ * normal boot. */
+void heap_corrupt_demo(void);
+
 #endif /* BHARAT_HEAP_H */

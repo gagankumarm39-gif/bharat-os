@@ -231,6 +231,8 @@ static virt_addr_t arena_lo;       /* address of the first block (tiling start) 
 static size_t     kmalloc_grows;   /* # of heap_grow() calls kmalloc made      */
 static size_t     used_bytes;      /* payload bytes currently handed out       */
 static size_t     used_blocks;     /* live allocations                         */
+static size_t     total_allocs;    /* lifetime successful kmalloc() calls      */
+static size_t     total_frees;     /* lifetime kfree() of a real block         */
 
 static inline size_t align_up_sz(size_t x, size_t a) {
     return (x + a - 1) & ~(a - 1);
@@ -355,6 +357,7 @@ void *kmalloc(size_t size) {
 
     used_bytes += b->total - OVERHEAD;
     used_blocks++;
+    total_allocs++;
     return payload_of(b);
 }
 
@@ -384,6 +387,7 @@ void kfree(void *ptr) {
 
     used_bytes -= b->total - OVERHEAD;
     used_blocks--;
+    total_frees++;
 
     /* Coalesce forward: absorb the next block if it is free. */
     block_t *nx = next_block(b);
@@ -495,19 +499,6 @@ void kmalloc_selftest(void) {
     kprintf("[kmalloc] self-test OK\n");
 }
 
-/* Largest payload any single free block can currently satisfy. */
-static size_t largest_free_payload(void) {
-    size_t best = 0;
-    for (block_t *c = free_head; c != NULL; c = c->next) {
-        if (c->magic != BLOCK_MAGIC)
-            panic("heap: free-list corruption at %p (0x%08x)", (void *)c, c->magic);
-        size_t cap = c->total - OVERHEAD;
-        if (cap > best)
-            best = cap;
-    }
-    return best;
-}
-
 void kfree_selftest(void) {
     kprintf("[kfree] self-test: begin\n");
 
@@ -606,7 +597,7 @@ void kfree_selftest(void) {
 
     /* --- Expansion still works after frees/coalescing: ask for more than any
      *     free block holds, so the arena must grow to satisfy it. */
-    size_t want_big = largest_free_payload() + PAGE_SIZE;
+    size_t want_big = largest_free_block() + PAGE_SIZE;
     size_t grows_before = kmalloc_grow_count();
     void *big = kmalloc(want_big);
     if (big == NULL)
@@ -629,4 +620,257 @@ void heap_double_free_demo(void) {
     kfree(p);
     kfree(p);
     panic("[kfree] negative test: double free was NOT detected");
+}
+
+/* ------------------------------------------------------------------------- */
+/* Stage 4 (4/6): allocator diagnostics + introspection                       */
+/*                                                                           */
+/* These are read-only probes over the same boundary-tagged tiling the        */
+/* allocator maintains. The tiled region is [arena_lo, brk): the first 4 KiB  */
+/* frames the arena self-test grew sit below arena_lo and are not blocks, so   */
+/* every walk starts at arena_lo, not HEAP_BASE.                              */
+/* ------------------------------------------------------------------------- */
+
+size_t largest_free_block(void) {
+    size_t best = 0;
+    for (block_t *c = free_head; c != NULL; c = c->next) {
+        if (c->magic != BLOCK_MAGIC)
+            panic("heap: free-list corruption at %p (0x%08x)", (void *)c, c->magic);
+        size_t cap = c->total - OVERHEAD;
+        if (cap > best)
+            best = cap;
+    }
+    return best;
+}
+
+void heap_stats(heap_stats_t *out) {
+    if (out == NULL)
+        return;
+
+    size_t free_blocks = 0, free_bytes = 0, largest = 0;
+    for (block_t *c = free_head; c != NULL; c = c->next) {
+        if (c->magic != BLOCK_MAGIC)
+            panic("heap_stats: free-list corruption at %p (0x%08x)",
+                  (void *)c, c->magic);
+        size_t cap = c->total - OVERHEAD;
+        free_blocks++;
+        free_bytes += cap;
+        if (cap > largest)
+            largest = cap;
+    }
+
+    out->arena_committed = heap_committed();
+    out->arena_limit     = HEAP_MAX_BYTES;
+    out->grow_calls      = kmalloc_grows;
+    out->live_blocks     = used_blocks;
+    out->live_payload    = used_bytes;
+    out->total_allocs    = total_allocs;
+    out->total_frees     = total_frees;
+    out->free_blocks     = free_blocks;
+    out->free_bytes      = free_bytes;
+    out->largest_free    = largest;
+    /* Every tiled block - free or used - carries one header + one footer. */
+    out->overhead_bytes  = (used_blocks + free_blocks) * OVERHEAD;
+    /* Scatter of free space: 0% when one block holds all of it, ->100% as the
+     * same free bytes break into ever-smaller pieces. */
+    out->frag_pct = free_bytes ? (unsigned)(100 - (largest * 100) / free_bytes)
+                               : 0;
+}
+
+bool heap_check(void) {
+    if (arena_lo == 0)
+        return true;                          /* no blocks tiled yet           */
+
+    const virt_addr_t brk = heap_brk();
+    size_t walk_free = 0, walk_used = 0, sum_total = 0;
+    bool prev_free = false;
+
+    block_t *b = (block_t *)(uintptr_t)arena_lo;
+    while ((virt_addr_t)(uintptr_t)b < brk) {
+        if (b->magic != BLOCK_MAGIC) {
+            kprintf("[heapdiag] CORRUPT: block %p bad header magic 0x%08x\n",
+                    (void *)b, b->magic);
+            return false;
+        }
+        if (b->total < MIN_BLOCK || (b->total & (HEAP_ALIGN - 1))) {
+            kprintf("[heapdiag] CORRUPT: block %p invalid total %zu\n",
+                    (void *)b, b->total);
+            return false;
+        }
+        if ((virt_addr_t)(uintptr_t)((uint8_t *)b + b->total) > brk) {
+            kprintf("[heapdiag] CORRUPT: block %p (total %zu) runs past brk\n",
+                    (void *)b, b->total);
+            return false;
+        }
+        footer_t *f = footer_of(b);
+        if (f->magic != BLOCK_MAGIC || f->total != b->total) {
+            kprintf("[heapdiag] CORRUPT: block %p footer mismatch "
+                    "(magic 0x%08x, total %zu)\n", (void *)b, f->magic, f->total);
+            return false;
+        }
+        if (b->free && prev_free) {
+            kprintf("[heapdiag] CORRUPT: adjacent free blocks at %p "
+                    "(coalescing invariant broken)\n", (void *)b);
+            return false;
+        }
+        if (b->free) walk_free++; else walk_used++;
+        sum_total += b->total;
+        prev_free  = b->free;
+        b = (block_t *)(uintptr_t)((uint8_t *)b + b->total);
+    }
+
+    if (sum_total != (size_t)(brk - arena_lo)) {
+        kprintf("[heapdiag] CORRUPT: blocks tile %zu bytes, arena spans %zu\n",
+                sum_total, (size_t)(brk - arena_lo));
+        return false;
+    }
+
+    /* The free list must contain exactly the blocks the walk marked free. */
+    size_t list_free = 0;
+    for (block_t *c = free_head; c != NULL; c = c->next) {
+        if (c->magic != BLOCK_MAGIC) {
+            kprintf("[heapdiag] CORRUPT: free-list node %p bad magic 0x%08x\n",
+                    (void *)c, c->magic);
+            return false;
+        }
+        if (!c->free) {
+            kprintf("[heapdiag] CORRUPT: free-list node %p not marked free\n",
+                    (void *)c);
+            return false;
+        }
+        list_free++;
+    }
+    if (list_free != walk_free) {
+        kprintf("[heapdiag] CORRUPT: free list has %zu nodes, walk found %zu "
+                "free blocks\n", list_free, walk_free);
+        return false;
+    }
+    if (walk_used != used_blocks) {
+        kprintf("[heapdiag] CORRUPT: walk found %zu used blocks, counter says %zu\n",
+                walk_used, used_blocks);
+        return false;
+    }
+    return true;
+}
+
+void heap_dump(void) {
+    heap_stats_t s;
+    heap_stats(&s);
+
+    kprintf("[heap dump] arena 0x%016lx -> 0x%016lx (committed %zu KiB, cap %zu MiB)\n",
+            (uint64_t)heap_base(), (uint64_t)heap_brk(),
+            s.arena_committed / 1024, s.arena_limit / (1024 * 1024));
+    kprintf("[heap dump] tiled blocks from 0x%016lx:\n", (uint64_t)arena_lo);
+
+    enum { MAX_LINES = 32 };
+    size_t shown = 0, total_blocks = 0;
+    if (arena_lo != 0) {
+        const virt_addr_t brk = heap_brk();
+        block_t *b = (block_t *)(uintptr_t)arena_lo;
+        while ((virt_addr_t)(uintptr_t)b < brk) {
+            if (b->magic != BLOCK_MAGIC) {
+                kprintf("[heap dump]   <corruption at %p: magic 0x%08x>\n",
+                        (void *)b, b->magic);
+                break;
+            }
+            if (shown < MAX_LINES) {
+                kprintf("[heap dump]   #%zu %p %s total %zu payload %zu\n",
+                        total_blocks, (void *)b, b->free ? "FREE" : "USED",
+                        b->total, b->total - OVERHEAD);
+                shown++;
+            }
+            total_blocks++;
+            b = (block_t *)(uintptr_t)((uint8_t *)b + b->total);
+        }
+    }
+    if (total_blocks > shown)
+        kprintf("[heap dump]   ... %zu more block(s)\n", total_blocks - shown);
+
+    kprintf("[heap dump] stats: %zu live / %zu free blocks, payload used %zu, "
+            "free %zu, largest free %zu, frag %u%%\n",
+            s.live_blocks, s.free_blocks, s.live_payload, s.free_bytes,
+            s.largest_free, s.frag_pct);
+    kprintf("[heap dump] lifetime: %zu allocs, %zu frees, %zu grow(s), "
+            "overhead %zu bytes\n",
+            s.total_allocs, s.total_frees, s.grow_calls, s.overhead_bytes);
+}
+
+void heap_diag_selftest(void) {
+    kprintf("[heapdiag] self-test: begin\n");
+
+    /* 1. Integrity: the arena must be fully consistent after the earlier heap,
+     *    kmalloc and kfree self-tests. */
+    if (!heap_check())
+        panic("[heapdiag] self-test: heap_check() failed on a healthy arena");
+    kprintf("[heapdiag] integrity walk OK\n");
+
+    /* 2. heap_stats() must be internally coherent: the live counters agree with
+     *    the allocator's, and largest_free never exceeds total free bytes. */
+    heap_stats_t s;
+    heap_stats(&s);
+    if (s.live_blocks != used_blocks || s.live_payload != used_bytes)
+        panic("[heapdiag] self-test: stats live counts disagree with allocator");
+    if (s.largest_free > s.free_bytes)
+        panic("[heapdiag] self-test: largest_free %zu > free_bytes %zu",
+              s.largest_free, s.free_bytes);
+    if (s.total_allocs < s.total_frees + s.live_blocks)
+        panic("[heapdiag] self-test: lifetime alloc/free accounting inconsistent");
+    kprintf("[heapdiag] stats: %zu live blocks, %zu payload, %zu free in %zu "
+            "block(s), frag %u%%\n",
+            s.live_blocks, s.live_payload, s.free_bytes, s.free_blocks,
+            s.frag_pct);
+
+    /* 3. largest_free_block(): a request of exactly that size must be satisfied
+     *    from an existing free block, i.e. WITHOUT growing the arena. */
+    size_t lf = largest_free_block();
+    if (lf != s.largest_free)
+        panic("[heapdiag] self-test: largest_free_block() %zu != stats %zu",
+              lf, s.largest_free);
+    if (lf > 0) {
+        size_t grows_before = kmalloc_grow_count();
+        void *p = kmalloc(lf);
+        if (p == NULL)
+            panic("[heapdiag] self-test: kmalloc(largest_free %zu) failed", lf);
+        if (kmalloc_grow_count() != grows_before)
+            panic("[heapdiag] self-test: largest-free alloc grew the arena");
+        kfree(p);
+        kprintf("[heapdiag] largest free block %zu bytes reused without growth\n",
+                lf);
+    } else {
+        kprintf("[heapdiag] largest free block: 0 (free list empty)\n");
+    }
+
+    /* 4. Counter deltas across one alloc/free pair. Re-snapshot first: step 3's
+     *    own alloc/free already moved the lifetime counters since step 2. */
+    heap_stats(&s);
+    size_t a0 = s.total_allocs, f0 = s.total_frees, live0 = s.live_blocks;
+    void *q = kmalloc(123);
+    if (q == NULL)
+        panic("[heapdiag] self-test: probe kmalloc failed");
+    heap_stats(&s);
+    if (s.total_allocs != a0 + 1 || s.live_blocks != live0 + 1)
+        panic("[heapdiag] self-test: alloc did not advance the counters");
+    kfree(q);
+    heap_stats(&s);
+    if (s.total_frees != f0 + 1 || s.live_blocks != live0)
+        panic("[heapdiag] self-test: free did not advance the counters");
+    if (!heap_check())
+        panic("[heapdiag] self-test: heap_check() failed after probe alloc/free");
+    kprintf("[heapdiag] counters: alloc/free pair tracked correctly\n");
+
+    /* 5. Snapshot of the live arena for the log. */
+    heap_dump();
+
+    kprintf("[heapdiag] self-test OK\n");
+}
+
+void heap_corrupt_demo(void) {
+    void *p = kmalloc(64);
+    block_t *b = block_of(p);
+    kprintf("[heapdiag] negative test: smashing magic at %p (expect detection)\n",
+            (void *)b);
+    b->magic = 0xDEADDEADu;
+    if (heap_check())
+        panic("[heapdiag] negative test: corruption was NOT detected");
+    panic("[heapdiag] negative test: corruption detected by heap_check (as expected)");
 }
